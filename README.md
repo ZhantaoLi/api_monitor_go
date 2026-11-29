@@ -12,6 +12,8 @@
 
 仓库地址：`https://github.com/ZhantaoLi/api_monitor_go`
 
+[![CI](https://github.com/ZhantaoLi/api_monitor_go/actions/workflows/ci.yml/badge.svg)](https://github.com/ZhantaoLi/api_monitor_go/actions/workflows/ci.yml)
+![License](https://img.shields.io/github/license/ZhantaoLi/api_monitor_go?style=flat-square&color=green)
 ![Repo Size](https://img.shields.io/github/repo-size/ZhantaoLi/api_monitor_go?style=flat-square&color=blue)
 ![Last Commit](https://img.shields.io/github/last-commit/ZhantaoLi/api_monitor_go?style=flat-square&color=blue)
 
@@ -90,6 +92,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o api-monitor .
 ```bash
 git clone https://github.com/ZhantaoLi/api_monitor_go.git
 cd api_monitor_go
+cp .env.example .env
 docker compose pull
 docker compose up -d
 ```
@@ -142,8 +145,7 @@ api_monitor_go/
 说明：
 
 - 当前运行时入口是根目录的 `main.go -> bootstrap.Start(webFS)`。
-- 页面实际由 `internal/view` 加载 `web/templates/` 渲染。
-- `web/` 根目录下保留的少量 `.html` 文件属于历史文件，当前运行时以模板目录为准。
+- 页面模板位于 `web/templates/`，由 `internal/view` 在启动时预解析并渲染。
 
 ## 核心架构
 
