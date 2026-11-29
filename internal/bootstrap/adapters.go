@@ -1,6 +1,8 @@
 package bootstrap
 
 import (
+	"fmt"
+
 	"api_monitor/internal/admin"
 	newmonitor "api_monitor/internal/monitor"
 	"api_monitor/internal/proxy"
@@ -70,6 +72,7 @@ func (a adminStoreAdapter) GetLatestModelStatuses(id int) ([]admin.ModelStatus, 
 }
 
 type adminMonitorAdapter struct {
+	db      *storesqlite.Database
 	monitor *newmonitor.MonitorService
 }
 
@@ -85,22 +88,17 @@ func (a adminMonitorAdapter) FetchModels(target *admin.Target) ([]string, error)
 	if target == nil {
 		return nil, nil
 	}
-	return a.monitor.FetchModels(&storesqlite.Target{
-		ID:                           target.ID,
-		Name:                         target.Name,
-		BaseURL:                      target.BaseURL,
-		Enabled:                      target.Enabled,
-		IntervalMin:                  target.IntervalMin,
-		TimeoutS:                     target.TimeoutS,
-		VerifySSL:                    target.VerifySSL,
-		Prompt:                       target.Prompt,
-		AnthropicVersion:             target.AnthropicVersion,
-		MaxModels:                    target.MaxModels,
-		SourceURL:                    target.SourceURL,
-		UpdatedAt:                    target.UpdatedAt,
-		SelectedModels:               append([]string(nil), target.SelectedModels...),
-		VisitorChannelActionsEnabled: target.VisitorChannelActionsEnabled,
-	})
+	if a.db == nil {
+		return nil, fmt.Errorf("database is nil")
+	}
+	fullTarget, err := a.db.GetTarget(target.ID)
+	if err != nil {
+		return nil, err
+	}
+	if fullTarget == nil {
+		return nil, fmt.Errorf("target not found")
+	}
+	return a.monitor.FetchModels(fullTarget)
 }
 
 func convertAdminTarget(target *storesqlite.Target) admin.Target {

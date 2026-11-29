@@ -1,21 +1,29 @@
 services:
   api-monitor-go:
     image: lming001/api-monitor-go:latest
+    # Uncomment to build locally from source instead of pulling the prebuilt image:
+    # build:
+    #   context: .
+    #   args:
+    #     APP_VERSION: local
     pull_policy: always
-    platform: linux/amd64
+    # Uncomment if you need to force amd64 on non-x86 hosts:
+    # platform: linux/amd64
     container_name: api-monitor-go
     restart: unless-stopped
     ports:
       - "8081:8081"
     environment:
-      - LOG_CLEANUP_ENABLED=1
-      - LOG_MAX_SIZE_MB=128
+      - LOG_CLEANUP_ENABLED=${LOG_CLEANUP_ENABLED:-1}
+      - LOG_MAX_SIZE_MB=${LOG_MAX_SIZE_MB:-128}
       # Optional knobs for low-resource servers (default values: 3 / 2)
       # - MONITOR_DETECT_CONCURRENCY=1
       # - MONITOR_MAX_PARALLEL_TARGETS=1
       - API_MONITOR_TOKEN_ADMIN=${API_MONITOR_TOKEN_ADMIN:-}
-      # Visitor token is optional; keep empty to disable visitor token auth
+      # Visitor token is optional; keep empty to allow anonymous visitor mode (when enabled in admin)
       - API_MONITOR_TOKEN_VISITOR=${API_MONITOR_TOKEN_VISITOR:-}
+      # Set to 1 only when deployed behind a trusted reverse proxy
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-0}
     volumes:
       - ./data:/app/data
     healthcheck:

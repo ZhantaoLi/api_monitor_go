@@ -11,6 +11,7 @@ data/
 # Secrets
 .env
 .env.*
+!.env.example
 
 # Logs and temp files
 *.log

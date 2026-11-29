@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -322,5 +323,45 @@ func TestAuthAnyMiddleware_BlockedIP(t *testing.T) {
 	}
 	if strings.TrimSpace(rr2.Header().Get("Retry-After")) == "" {
 		t.Fatalf("blocked response should include Retry-After")
+	}
+}
+
+func TestAdminSessionManager_ConcurrentUpdatePasswordNoRace(t *testing.T) {
+	mgr := NewAdminSessionManager("pass-0", time.Hour)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				_ = mgr.Enabled()
+				tok, ok := mgr.Login("pass-0")
+				if ok {
+					_ = mgr.Validate(tok)
+				}
+				if idx == 0 {
+					mgr.UpdatePassword("pass-0", tok)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestAuthAnyMiddleware_AnonymousVisitorAllowsEmptyBearer(t *testing.T) {
+	SetAuthTokens("admin-token", "")
+	SetVisitorModeEnabled(true)
+	t.Cleanup(func() { SetVisitorModeEnabled(false) })
+
+	handler := AuthAnyMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]any{"role": string(AuthRoleFromRequest(r))})
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/targets", nil)
+	req.Header.Set("Authorization", "Bearer ")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected anonymous visitor with empty Bearer to pass, got=%d body=%s", rr.Code, rr.Body.String())
 	}
 }

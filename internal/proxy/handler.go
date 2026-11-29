@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
+
+	"api_monitor/internal/auth"
 )
 
 type proxyResolvedModel struct {
@@ -76,6 +81,57 @@ func extractModelFromPayload(body []byte) string {
 	}
 	model, _ := payload["model"].(string)
 	return strings.TrimSpace(model)
+}
+
+func isStreamingProxyRequest(r *http.Request, body []byte) bool {
+	if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false
+	}
+	stream, _ := payload["stream"].(bool)
+	return stream
+}
+
+func stripInternalProxyQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawQuery
+	}
+	q.Del("target_id")
+	return q.Encode()
+}
+
+func copyProxyResponseBody(w http.ResponseWriter, body io.Reader, shouldFlush bool) error {
+	flusher, canFlush := w.(http.Flusher)
+	if !shouldFlush || !canFlush {
+		_, err := io.Copy(w, body)
+		return err
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			flusher.Flush()
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
 }
 
 func filterProxyCandidates(targets []Target, allowedTargetIDs []int) []Target {
@@ -250,7 +306,10 @@ func (h *Handler) CreateProxyKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req createProxyKeyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := auth.ReadJSON(r, w, &req); err != nil {
+		if auth.IsRequestBodyTooLarge(err) {
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid JSON"})
 		return
 	}
@@ -408,10 +467,27 @@ func (h *Handler) resolveProxyModel(key *ProxyKey, requestedModel string, reques
 	return nil, fmt.Errorf("model not found or not successful in latest run: %s", requestedModel)
 }
 
-func (h *Handler) ProxyModels(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) authenticateProxyWithRateLimit(w http.ResponseWriter, r *http.Request) (*ProxyKey, bool) {
+	clientIP := auth.ClientIPFromRequest(r)
+	if blocked, retryAfter := auth.GlobalAuthFailureProtector.IsBlocked(auth.FailureScopeToken, clientIP); blocked {
+		auth.WriteBlockedAuthResponse(w, retryAfter)
+		return nil, false
+	}
 	key, err := h.authenticateProxyRequest(r)
 	if err != nil {
+		if errors.Is(err, errProxyInvalidAuthHeader) || errors.Is(err, errProxyInvalidKey) {
+			auth.GlobalAuthFailureProtector.RecordFailure(auth.FailureScopeToken, clientIP)
+		}
 		writeProxyAuthError(w, err)
+		return nil, false
+	}
+	auth.GlobalAuthFailureProtector.Clear(auth.FailureScopeToken, clientIP)
+	return key, true
+}
+
+func (h *Handler) ProxyModels(w http.ResponseWriter, r *http.Request) {
+	key, ok := h.authenticateProxyWithRateLimit(w, r)
+	if !ok {
 		return
 	}
 
@@ -466,15 +542,19 @@ func (h *Handler) ProxyModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, forcedModel string) {
-	key, err := h.authenticateProxyRequest(r)
-	if err != nil {
-		writeProxyAuthError(w, err)
+	key, ok := h.authenticateProxyWithRateLimit(w, r)
+	if !ok {
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, proxyBodyMaxBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"detail": "request body too large (max 10 MiB)"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "failed to read request body"})
 		return
 	}
@@ -537,12 +617,33 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 
 	target := resolved.Target
 	upstreamURL := strings.TrimRight(normalizeBaseURL(target.BaseURL), "/") + upstreamPath
-	if r.URL.RawQuery != "" {
-		upstreamURL += "?" + r.URL.RawQuery
+	if cleanQuery := stripInternalProxyQuery(r.URL.RawQuery); cleanQuery != "" {
+		upstreamURL += "?" + cleanQuery
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, bytes.NewReader(upstreamBody))
+	streaming := isStreamingProxyRequest(r, body)
+	reqCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var headersReceived atomic.Bool
+	var headerTimer *time.Timer
+	if streaming {
+		headerTimeout := time.Duration(target.TimeoutS * float64(time.Second))
+		if headerTimeout <= 0 {
+			headerTimeout = 30 * time.Second
+		}
+		headerTimer = time.AfterFunc(headerTimeout, func() {
+			if !headersReceived.Load() {
+				cancel()
+			}
+		})
+	}
+
+	upReq, err := http.NewRequestWithContext(reqCtx, r.Method, upstreamURL, bytes.NewReader(upstreamBody))
 	if err != nil {
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": "failed to create upstream request"})
 		return
 	}
@@ -564,7 +665,11 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 		upReq.Header.Set("X-Goog-Api-Key", target.APIKey)
 	}
 
-	upResp, err := getOrCreateProxyClient(target.TimeoutS, target.VerifySSL).Do(upReq)
+	upResp, err := newProxyHTTPClient(target.TimeoutS, target.VerifySSL, streaming).Do(upReq)
+	headersReceived.Store(true)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
 		return
@@ -582,7 +687,8 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 			_ = h.store.TouchProxyKeyUsage(keyID, targetID)
 		}()
 	}
-	if _, err := io.Copy(w, upResp.Body); err != nil {
+	shouldFlush := streaming || strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
+	if err := copyProxyResponseBody(w, upResp.Body, shouldFlush); err != nil {
 		log.Printf("[proxy] copy response failed: %v", err)
 	}
 }

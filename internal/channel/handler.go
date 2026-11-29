@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -138,6 +139,15 @@ func sanitizeCreateTargetPayload(payload map[string]any, role auth.AuthRole) map
 	return sanitized
 }
 
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Host != ""
+}
+
 func validateTargetPayload(payload map[string]any) error {
 	if v, ok := payload["name"]; ok {
 		s := strings.TrimSpace(stringFromAny(v, ""))
@@ -147,12 +157,12 @@ func validateTargetPayload(payload map[string]any) error {
 	}
 	if v, ok := payload["base_url"]; ok {
 		s := strings.TrimSpace(stringFromAny(v, ""))
-		if len(s) < 3 || len(s) > 512 {
-			return fmt.Errorf("base_url must be 3-512 chars")
+		if len(s) < 3 || len(s) > 512 || !isValidHTTPURL(s) {
+			return fmt.Errorf("base_url must be a valid http(s) URL (3-512 chars)")
 		}
 	}
 	if v, ok := payload["api_key"]; ok {
-		s := stringFromAny(v, "")
+		s := strings.TrimSpace(stringFromAny(v, ""))
 		if len(s) < 1 || len(s) > 2048 {
 			return fmt.Errorf("api_key must be 1-2048 chars")
 		}
@@ -198,8 +208,12 @@ func validateTargetPayload(payload map[string]any) error {
 		if !ok {
 			return fmt.Errorf("source_url must be a string or null")
 		}
-		if len(strings.TrimSpace(s)) > 1024 {
+		trimmed := strings.TrimSpace(s)
+		if len(trimmed) > 1024 {
 			return fmt.Errorf("source_url must be <= 1024 chars")
+		}
+		if trimmed != "" && !isValidHTTPURL(trimmed) {
+			return fmt.Errorf("source_url must be a valid http(s) URL")
 		}
 	}
 	if _, ok := payload["visitor_channel_actions_enabled"]; ok {
@@ -566,9 +580,9 @@ func (h *Handler) CreateTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload = sanitizeCreateTargetPayload(payload, auth.AuthRoleFromRequest(r))
-	name, _ := payload["name"].(string)
-	baseURL, _ := payload["base_url"].(string)
-	apiKey, _ := payload["api_key"].(string)
+	name := strings.TrimSpace(stringFromAny(payload["name"], ""))
+	baseURL := strings.TrimSpace(stringFromAny(payload["base_url"], ""))
+	apiKey := strings.TrimSpace(stringFromAny(payload["api_key"], ""))
 	if name == "" || len(baseURL) < 3 || apiKey == "" {
 		auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "name, base_url, api_key are required"})
 		return

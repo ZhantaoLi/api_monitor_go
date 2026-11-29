@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"api_monitor/internal/store/sqlite"
 )
@@ -157,5 +158,92 @@ func TestDetectOne_GPT5FamilyUsesResponsesEndpoint(t *testing.T) {
 	}
 	if result.Endpoint != "responses" {
 		t.Fatalf("unexpected endpoint=%q, want responses", result.Endpoint)
+	}
+}
+
+func TestUTLSTransportPlainHTTPWithPort(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"}]}`))
+	}))
+	defer server.Close()
+
+	// httptest.NewServer listens on http://127.0.0.1:<port>; utlsTransport must not attempt TLS handshake.
+	client := httpClient(5, true)
+	res, err := httpJSON(client, http.MethodGet, server.URL+"/v1/models", nil, nil)
+	if err != nil {
+		t.Fatalf("plain http request with explicit port failed: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", res.StatusCode)
+	}
+}
+
+func TestDetectOneSendsOfficialAPIKeyHeaders(t *testing.T) {
+	var gotAnthropicKey string
+	var gotGeminiKey string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/messages":
+			gotAnthropicKey = r.Header.Get("x-api-key")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []map[string]any{{"type": "text", "text": "OK"}},
+			})
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models/"):
+			gotGeminiKey = r.Header.Get("x-goog-api-key")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": "OK"}},
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ms := &MonitorService{}
+	target := &sqlite.Target{
+		Name:             "provider",
+		BaseURL:          server.URL,
+		APIKey:           "sk-secret-key",
+		TimeoutS:         5,
+		VerifySSL:        true,
+		Prompt:           "hi",
+		AnthropicVersion: "2025-09-29",
+	}
+
+	resClaude := ms.detectOne(target, "claude-sonnet-4-5", server.Client(), 0)
+	if !resClaude.Success {
+		t.Fatalf("claude detection failed: %v", resClaude.Error)
+	}
+	if gotAnthropicKey != "sk-secret-key" {
+		t.Fatalf("anthropic x-api-key = %q, want sk-secret-key", gotAnthropicKey)
+	}
+
+	resGemini := ms.detectOne(target, "gemini-2.5-pro", server.Client(), 0)
+	if !resGemini.Success {
+		t.Fatalf("gemini detection failed: %v", resGemini.Error)
+	}
+	if gotGeminiKey != "sk-secret-key" {
+		t.Fatalf("gemini x-goog-api-key = %q, want sk-secret-key", gotGeminiKey)
+	}
+}
+
+func TestTruncStrPreservesValidUTF8(t *testing.T) {
+	in := "你好世界hello"
+	out := truncStr(in, 5)
+	if !utf8.ValidString(out) {
+		t.Fatalf("truncStr produced invalid UTF-8: %q", out)
+	}
+	if len(out) > 5 {
+		t.Fatalf("truncStr byte len=%d > 5", len(out))
+	}
+	if out != "你" {
+		t.Fatalf("truncStr(%q, 5) = %q, want %q", in, out, "你")
 	}
 }

@@ -47,7 +47,10 @@ type AuthFailureProtector struct {
 
 var GlobalAuthFailureProtector = NewAuthFailureProtector()
 
-const AdminSessionCookieName = "api_monitor_admin_session"
+const (
+	AdminSessionCookieName = "api_monitor_admin_session"
+	maxAuthFailureEntries  = 4096
+)
 
 func NewAuthFailureProtector() *AuthFailureProtector {
 	return NewAuthFailureProtectorWithNow(
@@ -145,6 +148,22 @@ func (p *AuthFailureProtector) RecordFailure(scope FailureScope, ip string) {
 			if p.isEntryExpired(v, now, policy) {
 				delete(entries, k)
 			}
+		}
+	}
+	if len(entries) > maxAuthFailureEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range entries {
+			if k == ip {
+				continue
+			}
+			if oldestKey == "" || v.lastFail.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastFail
+			}
+		}
+		if oldestKey != "" {
+			delete(entries, oldestKey)
 		}
 	}
 }
@@ -356,7 +375,7 @@ func authenticateRequestRole(r *http.Request) (AuthRole, bool) {
 		}
 	}
 
-	if IsVisitorModeEnabled() && visitorToken == "" && (auth == "" || auth == "Bearer ") {
+	if IsVisitorModeEnabled() && visitorToken == "" && (auth == "" || strings.EqualFold(auth, "Bearer")) {
 		return AuthRoleVisitor, true
 	}
 
