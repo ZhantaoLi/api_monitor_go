@@ -132,7 +132,7 @@
                       <span x-show="!t.enabled"
                         class="px-1.5 py-0.5 rounded text-xxs bg-zinc-200 dark:bg-zinc-800 text-zinc-500 border border-zinc-300 dark:border-zinc-700">DISABLED</span>
                       <div class="ml-1 flex items-center gap-1.5">
-                        <a x-show="t.source_url" :href="t.source_url" target="_blank" @click.stop
+                        <a x-show="safeExternalURL(t.source_url)" :href="safeExternalURL(t.source_url)" target="_blank" rel="noopener noreferrer" @click.stop
                           class="p-1 rounded-md hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 transition-colors">
                           <i class="ph-bold ph-link"></i>
                         </a>
@@ -204,7 +204,7 @@
               <div class="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-4">
                 <span class="text-xs font-bold uppercase text-zinc-500 tracking-wider hidden sm:inline">Model Status</span>
                 <div class="flex flex-wrap items-center gap-2">
-                  <button x-show="authRole === 'admin'" @click.stop="runTarget(t.id)" :disabled="t.running"
+                  <button x-show="authRole === 'admin' || t.can_operate" @click.stop="runTarget(t.id)" :disabled="t.running"
                     class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
                     <i class="ph-bold ph-play" :class="t.running ? 'animate-pulse' : ''"></i>
                     <span x-text="t.running ? 'Checking...' : 'Check Now'"></span>
@@ -219,7 +219,7 @@
                     <i class="ph-bold ph-funnel"></i>
                     Models
                   </button>
-                  <a x-show="t.source_url" :href="t.source_url" target="_blank" @click.stop
+                  <a x-show="safeExternalURL(t.source_url)" :href="safeExternalURL(t.source_url)" target="_blank" rel="noopener noreferrer" @click.stop
                     class="p-1.5 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-colors">
                     <i class="ph-bold ph-link"></i>
                   </a>
@@ -243,11 +243,11 @@
                       :class="t.enabled ? 'text-zinc-500' : 'text-zinc-400'">
                       <i class="ph-bold" :class="t.enabled ? 'ph-power' : 'ph-plug'"></i>
                     </button>
-                    <button @click.stop="deleteTarget(t.id)"
-                      class="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-500/20 text-zinc-400 hover:text-red-500 transition-colors">
-                      <i class="ph-bold ph-trash"></i>
-                    </button>
                   </div>
+                  <button x-show="authRole === 'admin' || t.can_operate" @click.stop="deleteTarget(t.id)"
+                    class="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-500/20 text-zinc-400 hover:text-red-500 transition-colors">
+                    <i class="ph-bold ph-trash"></i>
+                  </button>
                 </div>
               </div>
 

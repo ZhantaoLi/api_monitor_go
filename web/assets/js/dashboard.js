@@ -625,6 +625,19 @@ function dashboard() {
             } finally {
                 this.modelModalSaving = false;
             }
+        },
+
+        safeExternalURL(raw) {
+            if (!raw || typeof raw !== 'string') return '';
+            try {
+                const parsed = new URL(raw.trim());
+                if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                    return parsed.href;
+                }
+            } catch (_) {
+                return '';
+            }
+            return '';
         }
     }
 }
