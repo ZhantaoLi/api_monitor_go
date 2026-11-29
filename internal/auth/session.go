@@ -29,7 +29,13 @@ func NewAdminSessionManager(password string, ttl time.Duration) *AdminSessionMan
 }
 
 func (m *AdminSessionManager) Enabled() bool {
-	return strings.TrimSpace(m.password) != ""
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	enabled := strings.TrimSpace(m.password) != ""
+	m.mu.Unlock()
+	return enabled
 }
 
 func (m *AdminSessionManager) createToken() (string, error) {
@@ -41,11 +47,17 @@ func (m *AdminSessionManager) createToken() (string, error) {
 }
 
 func (m *AdminSessionManager) Login(password string) (string, bool) {
-	if !m.Enabled() {
+	if m == nil {
+		return "", false
+	}
+	m.mu.Lock()
+	expected := strings.TrimSpace(m.password)
+	m.mu.Unlock()
+	if expected == "" {
 		return "", false
 	}
 	passA := []byte(password)
-	passB := []byte(m.password)
+	passB := []byte(expected)
 	if len(passA) != len(passB) || subtle.ConstantTimeCompare(passA, passB) != 1 {
 		return "", false
 	}
@@ -67,12 +79,15 @@ func (m *AdminSessionManager) Login(password string) (string, bool) {
 }
 
 func (m *AdminSessionManager) Validate(token string) bool {
-	if token == "" || !m.Enabled() {
+	if m == nil || token == "" {
 		return false
 	}
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.TrimSpace(m.password) == "" {
+		return false
+	}
 	expireAt, ok := m.sessions[token]
 	if !ok {
 		return false

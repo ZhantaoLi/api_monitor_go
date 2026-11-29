@@ -429,3 +429,22 @@ func TestPatchTargetAllowsAdminWrite(t *testing.T) {
 		t.Fatalf("updated base_url=%v, want https://new.example.com", got)
 	}
 }
+
+func TestValidateTargetPayloadRejectsUnsafeURLSchemes(t *testing.T) {
+	if err := validateTargetPayload(map[string]any{
+		"source_url": "javascript:alert(1)",
+	}); err == nil {
+		t.Fatalf("expected javascript: source_url to be rejected")
+	}
+	if err := validateTargetPayload(map[string]any{
+		"base_url": "ftp://example.com",
+	}); err == nil {
+		t.Fatalf("expected non-http(s) base_url to be rejected")
+	}
+	if err := validateTargetPayload(map[string]any{
+		"base_url":   "https://api.example.com",
+		"source_url": "https://docs.example.com",
+	}); err != nil {
+		t.Fatalf("expected valid http(s) URLs to pass, got=%v", err)
+	}
+}

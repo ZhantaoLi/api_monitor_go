@@ -178,3 +178,71 @@ func TestProxyChatCompletionsRewritesModelAndForwards(t *testing.T) {
 		t.Fatalf("unexpected upstream model header: %s", rr.Header().Get("X-Proxy-Upstream-Model"))
 	}
 }
+
+type flushTrackingRecorder struct {
+	*httptest.ResponseRecorder
+	flushes int
+}
+
+func (f *flushTrackingRecorder) Flush() {
+	f.flushes++
+	f.ResponseRecorder.Flush()
+}
+
+func TestProxyStreamingFlushesChunksAndStripsTargetIDQuery(t *testing.T) {
+	var gotRawQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: chunk1\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		_, _ = w.Write([]byte("data: chunk2\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	store := &stubStore{
+		key: &ProxyKey{ID: 8},
+		targets: []Target{{
+			ID:        1,
+			Name:      "alpha",
+			BaseURL:   upstream.URL,
+			APIKey:    "upstream-secret",
+			Enabled:   true,
+			TimeoutS:  5,
+			VerifySSL: true,
+		}},
+		statuses: map[int][]ModelStatus{
+			1: {{Model: "gpt-4o", Success: true}},
+		},
+	}
+	h := NewHandler(store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?target_id=1&foo=bar", strings.NewReader(`{"model":"alpha/gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Content-Type", "application/json")
+	rec := &flushTrackingRecorder{ResponseRecorder: httptest.NewRecorder()}
+
+	h.ProxyChatCompletions(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unexpected status: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.flushes == 0 {
+		t.Fatalf("expected streaming response to flush at least once")
+	}
+	if !strings.Contains(rec.Body.String(), "chunk1") || !strings.Contains(rec.Body.String(), "chunk2") {
+		t.Fatalf("unexpected streamed body: %q", rec.Body.String())
+	}
+	if strings.Contains(gotRawQuery, "target_id") {
+		t.Fatalf("internal target_id query parameter should be stripped, got=%q", gotRawQuery)
+	}
+	if gotRawQuery != "foo=bar" {
+		t.Fatalf("expected remaining query params to be preserved, got=%q", gotRawQuery)
+	}
+}

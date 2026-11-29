@@ -160,7 +160,7 @@ func setupRoutes(
 
 func Start(webFS fs.FS) {
 	cfg := loadConfig()
-	log.Printf("[main] lming001/api_monitor_go:%s", resolveAppVersion())
+	log.Printf("[main] lming001/api-monitor-go:%s", resolveAppVersion())
 
 	db, logCleanupEnabled, logMaxSizeMB, runtimeAdminAPIToken, runtimeVisitorAPIToken,
 		adminTokenGenerated := initDatabase(cfg)
@@ -211,7 +211,7 @@ func Start(webFS fs.FS) {
 	}
 
 	channelHandler := channel.NewHandler(db, monitorSvc, bus)
-	adminHandler := admin.NewHandler(adminStoreAdapter{db: db}, adminMonitorAdapter{monitor: monitorSvc}, bus, sessions)
+	adminHandler := admin.NewHandler(adminStoreAdapter{db: db}, adminMonitorAdapter{db: db, monitor: monitorSvc}, bus, sessions)
 	proxyHandler := proxy.NewHandler(proxyStoreAdapter{db: db})
 
 	mux := http.NewServeMux()

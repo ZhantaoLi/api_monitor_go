@@ -71,15 +71,22 @@ func buildPageData(in pageDataInput) PageData {
 }
 
 func parseBoolString(v string, def bool) bool {
-	v = strings.TrimSpace(v)
-	if v == "" {
+	s := strings.TrimSpace(strings.ToLower(v))
+	if s == "" {
 		return def
 	}
-	parsed, err := strconv.ParseBool(v)
-	if err != nil {
-		return def
+	switch s {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		parsed, err := strconv.ParseBool(s)
+		if err != nil {
+			return def
+		}
+		return parsed
 	}
-	return parsed
 }
 
 var pageRegistry = map[string]pageSpec{

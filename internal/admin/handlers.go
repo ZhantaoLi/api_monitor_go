@@ -86,12 +86,35 @@ func (h *AdminHandler) AdminPatchSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Validate all provided fields up front to avoid partial persistence on bad input.
 	if req.APIMonitorTokenAdmin != nil {
 		token := strings.TrimSpace(*req.APIMonitorTokenAdmin)
 		if token == "" || len(token) > 256 {
 			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "api_monitor_token_admin must be 1-256 chars"})
 			return
 		}
+	}
+	if req.APIMonitorTokenVisitor != nil {
+		if len(strings.TrimSpace(*req.APIMonitorTokenVisitor)) > 256 {
+			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "api_monitor_token_visitor must be <= 256 chars"})
+			return
+		}
+	}
+	if req.ProxyMasterToken != nil {
+		if len(strings.TrimSpace(*req.ProxyMasterToken)) > 256 {
+			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "proxy_master_token must be <= 256 chars"})
+			return
+		}
+	}
+	if req.LogMaxSizeMB != nil {
+		if *req.LogMaxSizeMB < 0 || *req.LogMaxSizeMB > 102400 {
+			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "log_max_size_mb must be 0-102400"})
+			return
+		}
+	}
+
+	if req.APIMonitorTokenAdmin != nil {
+		token := strings.TrimSpace(*req.APIMonitorTokenAdmin)
 		if err := h.Store.SetSetting(SettingRuntimeAPIToken, token); err != nil {
 			auth.WriteJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 			return
@@ -104,10 +127,6 @@ func (h *AdminHandler) AdminPatchSettings(w http.ResponseWriter, r *http.Request
 
 	if req.APIMonitorTokenVisitor != nil {
 		token := strings.TrimSpace(*req.APIMonitorTokenVisitor)
-		if len(token) > 256 {
-			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "api_monitor_token_visitor must be <= 256 chars"})
-			return
-		}
 		if err := h.Store.SetSetting(SettingRuntimeVisitorAPIToken, token); err != nil {
 			auth.WriteJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 			return
@@ -125,10 +144,6 @@ func (h *AdminHandler) AdminPatchSettings(w http.ResponseWriter, r *http.Request
 	}
 
 	if req.ProxyMasterToken != nil {
-		if len(strings.TrimSpace(*req.ProxyMasterToken)) > 256 {
-			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "proxy_master_token must be <= 256 chars"})
-			return
-		}
 		if err := h.Store.SetSetting(SettingProxyMasterToken, strings.TrimSpace(*req.ProxyMasterToken)); err != nil {
 			auth.WriteJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 			return
@@ -147,10 +162,6 @@ func (h *AdminHandler) AdminPatchSettings(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if req.LogMaxSizeMB != nil {
-		if *req.LogMaxSizeMB < 0 || *req.LogMaxSizeMB > 102400 {
-			auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "log_max_size_mb must be 0-102400"})
-			return
-		}
 		cleanupMaxMB = *req.LogMaxSizeMB
 		if err := h.Store.SetSetting(SettingLogMaxSizeMB, strconv.Itoa(cleanupMaxMB)); err != nil {
 			auth.WriteJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})

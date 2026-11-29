@@ -21,13 +21,23 @@ type Database struct {
 	mu   sync.Mutex
 }
 
+// sqliteDSN attaches per-connection SQLite pragmas so every pooled connection
+// enforces foreign keys, WAL mode, and a busy timeout.
+func sqliteDSN(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+}
+
 // NewDatabase creates (or opens) an SQLite database at path.
 func NewDatabase(path string) (*Database, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
-	conn, err := sql.Open("sqlite", path)
+	conn, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -38,6 +48,10 @@ func NewDatabase(path string) (*Database, error) {
 		return nil, err
 	}
 	if _, err := conn.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if _, err := conn.Exec("PRAGMA busy_timeout = 5000"); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -140,6 +154,9 @@ func (d *Database) InitDB() error {
 
 		CREATE INDEX IF NOT EXISTS idx_run_models_target_time
 		ON run_models(target_id, timestamp DESC);
+
+		CREATE INDEX IF NOT EXISTS idx_run_models_target_model_time
+		ON run_models(target_id, model, timestamp DESC, id DESC);
 
 		CREATE INDEX IF NOT EXISTS idx_run_models_run
 		ON run_models(run_id);
@@ -575,9 +592,9 @@ func (d *Database) GetTarget(targetID int) (*Target, error) {
 func (d *Database) CreateTarget(payload map[string]any) (*Target, error) {
 	now := float64(time.Now().UnixMilli()) / 1000.0
 
-	name, _ := payload["name"].(string)
-	baseURL, _ := payload["base_url"].(string)
-	apiKey, _ := payload["api_key"].(string)
+	name := strings.TrimSpace(stringFromAny(payload["name"], ""))
+	baseURL := strings.TrimSpace(stringFromAny(payload["base_url"], ""))
+	apiKey := strings.TrimSpace(stringFromAny(payload["api_key"], ""))
 	enabled := boolFromAny(payload["enabled"], true)
 	intervalMin := intFromAny(payload["interval_min"], 30)
 	timeoutS := floatFromAny(payload["timeout_s"], 30.0)
@@ -650,6 +667,16 @@ func (d *Database) UpdateTarget(targetID int, updates map[string]any) (*Target, 
 			args = append(args, string(modelsJSON))
 		case "timeout_s":
 			args = append(args, floatFromAny(val, 30.0))
+		case "name", "base_url", "api_key", "prompt", "anthropic_version":
+			args = append(args, strings.TrimSpace(stringFromAny(val, "")))
+		case "source_url":
+			if val == nil {
+				args = append(args, nil)
+			} else if s := strings.TrimSpace(stringFromAny(val, "")); s == "" {
+				args = append(args, nil)
+			} else {
+				args = append(args, s)
+			}
 		default:
 			args = append(args, val)
 		}
@@ -796,13 +823,13 @@ func (d *Database) ListDueTargets(nowTS float64) ([]Target, error) {
 	return targets, rows.Err()
 }
 
-// GetLatestModelStatuses returns model statuses from the latest run.
+// GetLatestModelStatuses returns model statuses from the latest completed run.
 func (d *Database) GetLatestModelStatuses(targetID int) ([]ModelStatus, error) {
 	conn := d.conn
 
 	var runID int
 	err := conn.QueryRow(
-		"SELECT id FROM runs WHERE target_id = ? ORDER BY started_at DESC LIMIT 1",
+		"SELECT id FROM runs WHERE target_id = ? AND status = 'completed' ORDER BY started_at DESC, id DESC LIMIT 1",
 		targetID,
 	).Scan(&runID)
 	if err == sql.ErrNoRows {
@@ -837,7 +864,7 @@ func (d *Database) GetLatestModelStatuses(targetID int) ([]ModelStatus, error) {
 	return statuses, rows.Err()
 }
 
-// GetLatestModelStatusesBatch returns latest model statuses for multiple targets.
+// GetLatestModelStatusesBatch returns latest model statuses from the latest completed run for multiple targets.
 func (d *Database) GetLatestModelStatusesBatch(targetIDs []int) (map[int][]ModelStatus, error) {
 	result := make(map[int][]ModelStatus, len(targetIDs))
 	if len(targetIDs) == 0 {
@@ -856,15 +883,19 @@ func (d *Database) GetLatestModelStatusesBatch(targetIDs []int) (map[int][]Model
 
 	query := `
 		WITH latest_runs AS (
-			SELECT target_id, MAX(id) AS run_id
+			SELECT target_id, id AS run_id,
+			       ROW_NUMBER() OVER (
+			           PARTITION BY target_id
+			           ORDER BY started_at DESC, id DESC
+			       ) AS rn
 			FROM runs
 			WHERE target_id IN (` + strings.Join(placeholders, ",") + `)
-			GROUP BY target_id
+			  AND status = 'completed'
 		)
 		SELECT rm.target_id, rm.protocol, rm.model, rm.success, rm.duration, rm.ttfb, rm.ping, rm.error
 		FROM run_models rm
 		JOIN latest_runs lr
-		  ON rm.run_id = lr.run_id AND rm.target_id = lr.target_id
+		  ON rm.run_id = lr.run_id AND rm.target_id = lr.target_id AND lr.rn = 1
 		ORDER BY rm.target_id ASC, rm.model ASC
 	`
 

@@ -108,14 +108,14 @@ func (b *connCloserBody) Close() error {
 }
 
 func (t *utlsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return http.DefaultTransport.RoundTrip(req)
+	}
+
 	host := req.URL.Hostname()
 	port := req.URL.Port()
 	if port == "" {
-		if req.URL.Scheme == "https" {
-			port = "443"
-		} else {
-			return http.DefaultTransport.RoundTrip(req)
-		}
+		port = "443"
 	}
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
@@ -188,6 +188,13 @@ func httpClient(timeoutS float64, verifySSL bool) *http.Client {
 
 // httpJSON performs an HTTP request and returns structured result.
 func httpJSON(client *http.Client, method, reqURL string, headers map[string]string, body any) (*HttpResult, error) {
+	return httpJSONWithContext(context.Background(), client, method, reqURL, headers, body)
+}
+
+func httpJSONWithContext(ctx context.Context, client *http.Client, method, reqURL string, headers map[string]string, body any) (*HttpResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -197,7 +204,7 @@ func httpJSON(client *http.Client, method, reqURL string, headers map[string]str
 		bodyReader = bytes.NewReader(data)
 	}
 
-	req, err := http.NewRequest(method, reqURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -239,10 +246,17 @@ func httpJSON(client *http.Client, method, reqURL string, headers map[string]str
 // ---------------------------------------------------------------------------
 
 func truncStr(s string, maxLen int) string {
-	if len(s) > maxLen {
-		return s[:maxLen]
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
 	}
-	return s
+	n := 0
+	for i := range s {
+		if i > maxLen {
+			return s[:n]
+		}
+		n = i
+	}
+	return s[:n]
 }
 
 // checkResponseBodyForError looks for error fields in a JSON response body.
@@ -439,6 +453,8 @@ type MonitorService struct {
 	cleanupMu      sync.Mutex
 	eventCallback  EventCallback
 	stopCh         chan struct{}
+	runCtx         context.Context
+	runCancel      context.CancelFunc
 	started        bool
 	wg             sync.WaitGroup
 }
@@ -462,6 +478,7 @@ func NewMonitorService(cfg MonitorConfig) *MonitorService {
 		cfg.MaxParallelTargets = 2
 	}
 	_ = os.MkdirAll(cfg.LogDir, 0o755)
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &MonitorService{
 		db:                 cfg.DB,
 		logDir:             cfg.LogDir,
@@ -472,7 +489,19 @@ func NewMonitorService(cfg MonitorConfig) *MonitorService {
 		runningTargets:     make(map[int]bool),
 		activeLogFiles:     make(map[string]bool),
 		stopCh:             make(chan struct{}),
+		runCtx:             runCtx,
+		runCancel:          runCancel,
 	}
+}
+
+func (ms *MonitorService) detectionContext() context.Context {
+	ms.mu.Lock()
+	ctx := ms.runCtx
+	ms.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 // SetEventCallback registers a callback for SSE events.
@@ -498,6 +527,9 @@ func (ms *MonitorService) Start() {
 		ms.mu.Unlock()
 		return
 	}
+	ms.stopCh = make(chan struct{})
+	ms.runCtx, ms.runCancel = context.WithCancel(context.Background())
+	stopCh := ms.stopCh
 	ms.started = true
 	ms.mu.Unlock()
 
@@ -510,7 +542,7 @@ func (ms *MonitorService) Start() {
 			select {
 			case <-ticker.C:
 				ms.ScanDueTargets()
-			case <-ms.stopCh:
+			case <-stopCh:
 				return
 			}
 		}
@@ -518,10 +550,13 @@ func (ms *MonitorService) Start() {
 	log.Println("[monitor] scheduler started")
 }
 
-// StopScheduler stops the periodic scan ticker without waiting for running detections.
+// StopScheduler stops the periodic scan ticker and cancels in-flight detection requests.
 func (ms *MonitorService) StopScheduler() {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	if ms.runCancel != nil {
+		ms.runCancel()
+	}
 	if !ms.started {
 		return
 	}
@@ -663,13 +698,23 @@ func (ms *MonitorService) runTarget(target *sqlite.Target) {
 		if err := ms.db.UpdateTargetAfterRun(target.ID, endedAt, lastStatus, total, success, fail, logFile, &errStr); err != nil {
 			log.Printf("[monitor] update target(error) failed target=%s run_id=%d: %v", target.Name, runID, err)
 		}
+		eventData, _ := json.Marshal(map[string]any{
+			"target_id":   target.ID,
+			"target_name": target.Name,
+			"status":      lastStatus,
+			"total":       total,
+			"success":     success,
+			"fail":        fail,
+		})
+		ms.emitEvent("run_completed", string(eventData))
 	}
 
 	log.Printf("[monitor] run start target=%s id=%d", target.Name, target.ID)
 
+	ctx := ms.detectionContext()
 	client := httpClient(target.TimeoutS, target.VerifySSL)
 
-	models, err := ms.getModels(target, client)
+	models, err := ms.getModelsWithContext(ctx, target, client)
 	if err != nil {
 		markRunError("error", 0, 0, 0, err)
 		log.Printf("[monitor] run failed target=%s: %v", target.Name, err)
@@ -686,16 +731,23 @@ func (ms *MonitorService) runTarget(target *sqlite.Target) {
 	sem := make(chan struct{}, ms.detectConcurrency)
 
 	// Measure TCP ping once for this target
-	pingS := measurePing(target.BaseURL, time.Duration(target.TimeoutS*float64(time.Second)))
+	pingS := measurePing(ctx, target.BaseURL, time.Duration(target.TimeoutS*float64(time.Second)))
 
 	var wg sync.WaitGroup
 	for _, modelID := range models {
 		wg.Add(1)
 		go func(mid string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
-			row := ms.detectOne(target, mid, client, pingS)
+			if ctx.Err() != nil {
+				return
+			}
+			row := ms.detectOneWithContext(ctx, target, mid, client, pingS)
 			resultCh <- row
 		}(modelID)
 	}
@@ -750,6 +802,11 @@ func (ms *MonitorService) runTarget(target *sqlite.Target) {
 	}
 	if writeErr != nil {
 		log.Printf("[monitor] target=%s log file write issue: %v", target.Name, writeErr)
+	}
+	if ctx.Err() != nil {
+		markRunError("error", len(rows), 0, 0, fmt.Errorf("detection cancelled: %w", ctx.Err()))
+		log.Printf("[monitor] run cancelled target=%s id=%d", target.Name, target.ID)
+		return
 	}
 
 	total := len(rows)
@@ -823,11 +880,15 @@ func (ms *MonitorService) pruneTargetRuns(targetID int) error {
 // ---------------------------------------------------------------------------
 
 func (ms *MonitorService) getModels(target *sqlite.Target, client *http.Client) ([]string, error) {
+	return ms.getModelsWithContext(context.Background(), target, client)
+}
+
+func (ms *MonitorService) getModelsWithContext(ctx context.Context, target *sqlite.Target, client *http.Client) ([]string, error) {
 	baseURL := normalizeBaseURL(target.BaseURL)
 	modelsURL := baseURL + "/v1/models"
 	headers := authHeaders(target.APIKey)
 
-	res, err := httpJSON(client, "GET", modelsURL, headers, nil)
+	res, err := httpJSONWithContext(ctx, client, "GET", modelsURL, headers, nil)
 	if err != nil {
 		return nil, fmt.Errorf("GET /v1/models failed: %w", err)
 	}
@@ -871,7 +932,10 @@ func (ms *MonitorService) FetchModels(target *sqlite.Target) ([]string, error) {
 }
 
 // measurePing measures TCP round-trip time to the target host.
-func measurePing(baseURL string, timeout time.Duration) float64 {
+func measurePing(ctx context.Context, baseURL string, timeout time.Duration) float64 {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parsed, err := url.Parse(normalizeBaseURL(baseURL))
 	if err != nil {
 		return 0
@@ -886,7 +950,8 @@ func measurePing(baseURL string, timeout time.Duration) float64 {
 		}
 	}
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return 0
 	}
@@ -955,6 +1020,10 @@ func routeToProtocol(route string) string {
 }
 
 func (ms *MonitorService) detectOne(target *sqlite.Target, modelID string, client *http.Client, pingS float64) DetectionResult {
+	return ms.detectOneWithContext(context.Background(), target, modelID, client, pingS)
+}
+
+func (ms *MonitorService) detectOneWithContext(ctx context.Context, target *sqlite.Target, modelID string, client *http.Client, pingS float64) DetectionResult {
 	route := ms.chooseRoute(modelID)
 	baseURL := normalizeBaseURL(target.BaseURL)
 	headers := authHeaders(target.APIKey)
@@ -1035,7 +1104,7 @@ func (ms *MonitorService) detectOne(target *sqlite.Target, modelID string, clien
 			"max_tokens": 50,
 			"messages":   []map[string]any{{"role": "user", "content": prompt}},
 		}
-		res, err := httpJSON(client, "POST", reqURL, headers, body)
+		res, err := httpJSONWithContext(ctx, client, "POST", reqURL, headers, body)
 		if err != nil {
 			return buildFail("chat", err.Error(), 0, 0, nil, false)
 		}
@@ -1055,7 +1124,7 @@ func (ms *MonitorService) detectOne(target *sqlite.Target, modelID string, clien
 				"stream": false,
 				"input":  []map[string]any{{"role": "user", "content": []map[string]any{{"type": "input_text", "text": prompt}}}},
 			}
-			res2, err2 := httpJSON(client, "POST", respURL, headers, respBody)
+			res2, err2 := httpJSONWithContext(ctx, client, "POST", respURL, headers, respBody)
 			if err2 != nil {
 				return buildFail("responses", err2.Error(), 0, 0, nil, false)
 			}
@@ -1070,7 +1139,7 @@ func (ms *MonitorService) detectOne(target *sqlite.Target, modelID string, clien
 			"stream": false,
 			"input":  []map[string]any{{"role": "user", "content": []map[string]any{{"type": "input_text", "text": prompt}}}},
 		}
-		res, err := httpJSON(client, "POST", reqURL, headers, body)
+		res, err := httpJSONWithContext(ctx, client, "POST", reqURL, headers, body)
 		if err != nil {
 			return buildFail("responses", err.Error(), 0, 0, nil, false)
 		}
@@ -1078,18 +1147,19 @@ func (ms *MonitorService) detectOne(target *sqlite.Target, modelID string, clien
 
 	case "anthropic":
 		reqURL := baseURL + "/v1/messages"
-		extHeaders := make(map[string]string)
+		extHeaders := make(map[string]string, len(headers)+2)
 		for k, v := range headers {
 			extHeaders[k] = v
 		}
 		extHeaders["anthropic-version"] = anthropicVersion
+		extHeaders["x-api-key"] = target.APIKey
 		body := map[string]any{
 			"model":      modelID,
 			"stream":     false,
 			"max_tokens": 50,
 			"messages":   []map[string]any{{"role": "user", "content": prompt}},
 		}
-		res, err := httpJSON(client, "POST", reqURL, extHeaders, body)
+		res, err := httpJSONWithContext(ctx, client, "POST", reqURL, extHeaders, body)
 		if err != nil {
 			return buildFail("messages", err.Error(), 0, 0, nil, false)
 		}
@@ -1107,11 +1177,16 @@ func (ms *MonitorService) detectOne(target *sqlite.Target, modelID string, clien
 		}
 		path := strings.Join(quotedParts, "/")
 		reqURL := baseURL + "/v1beta/models/" + path
+		extHeaders := make(map[string]string, len(headers)+1)
+		for k, v := range headers {
+			extHeaders[k] = v
+		}
+		extHeaders["x-goog-api-key"] = target.APIKey
 		body := map[string]any{
 			"contents":         []map[string]any{{"parts": []map[string]any{{"text": prompt}}}},
 			"generationConfig": map[string]any{"maxOutputTokens": 10},
 		}
-		res, err := httpJSON(client, "POST", reqURL, headers, body)
+		res, err := httpJSONWithContext(ctx, client, "POST", reqURL, extHeaders, body)
 		if err != nil {
 			return buildFail("gemini", err.Error(), 0, 0, nil, false)
 		}

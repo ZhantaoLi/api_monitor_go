@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -211,6 +212,15 @@ func parseIntString(v string, def int) int {
 	return n
 }
 
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Host != ""
+}
+
 func validateTargetPayload(payload map[string]any) error {
 	if v, ok := payload["name"]; ok {
 		s := strings.TrimSpace(stringFromAny(v, ""))
@@ -220,8 +230,8 @@ func validateTargetPayload(payload map[string]any) error {
 	}
 	if v, ok := payload["base_url"]; ok {
 		s := strings.TrimSpace(stringFromAny(v, ""))
-		if len(s) < 3 || len(s) > 512 {
-			return fmt.Errorf("base_url must be 3-512 chars")
+		if len(s) < 3 || len(s) > 512 || !isValidHTTPURL(s) {
+			return fmt.Errorf("base_url must be a valid http(s) URL (3-512 chars)")
 		}
 	}
 	if v, ok := payload["interval_min"]; ok {
@@ -265,8 +275,12 @@ func validateTargetPayload(payload map[string]any) error {
 		if !ok {
 			return fmt.Errorf("source_url must be a string or null")
 		}
-		if len(strings.TrimSpace(s)) > 1024 {
+		trimmed := strings.TrimSpace(s)
+		if len(trimmed) > 1024 {
 			return fmt.Errorf("source_url must be <= 1024 chars")
+		}
+		if trimmed != "" && !isValidHTTPURL(trimmed) {
+			return fmt.Errorf("source_url must be a valid http(s) URL")
 		}
 	}
 	if _, ok := payload["visitor_channel_actions_enabled"]; ok {

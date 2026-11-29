@@ -96,6 +96,39 @@ func TestAdminPatchSettings_UpdatesAuthTokensAndBus(t *testing.T) {
 	}
 }
 
+func TestAdminPatchSettings_ValidatesAllFieldsBeforePersisting(t *testing.T) {
+	store := &fakeAdminStore{
+		settings: map[string]string{
+			SettingProxyMasterToken: "original-master",
+			SettingLogMaxSizeMB:     "500",
+		},
+	}
+	mon := &fakeMonitor{cleanupEnabled: true, cleanupMB: 500}
+	sessions := auth.NewAdminSessionManager("old-admin", time.Hour)
+	token := mustLogin(t, sessions, "old-admin")
+
+	h := &AdminHandler{
+		Store:    store,
+		Monitor:  mon,
+		Sessions: sessions,
+	}
+
+	// proxy_master_token is valid, but log_max_size_mb is invalid (-1); nothing should be persisted.
+	body := `{"proxy_master_token":"should-not-save","log_max_size_mb":-1}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/admin/settings", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: AdminSessionCookieName, Value: token, Path: "/"})
+	rr := httptest.NewRecorder()
+
+	h.AdminPatchSettings(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if got := store.settings[SettingProxyMasterToken]; got != "original-master" {
+		t.Fatalf("invalid batch patch partially mutated proxy_master_token to %q", got)
+	}
+}
+
 func TestAdminLoginRejectsTooLargeJSONBody(t *testing.T) {
 	h := &AdminHandler{Sessions: auth.NewAdminSessionManager("correct-token", 24*time.Hour)}
 

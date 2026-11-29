@@ -135,7 +135,14 @@ func resolveOptionalRuntimeSecret(db settingsStore, envName, settingKey string) 
 	return "", false, nil
 }
 
+// appVersion can be injected at build time via:
+// -ldflags="-X api_monitor/internal/bootstrap.appVersion=v1.4.0"
+var appVersion string
+
 func resolveAppVersion() string {
+	if v := strings.TrimSpace(appVersion); v != "" {
+		return normalizeVersion(v)
+	}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		v := strings.TrimSpace(info.Main.Version)
 		if v != "" && v != "(devel)" {
