@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1.7
-FROM golang:1.24-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder
 WORKDIR /src
 
+ARG TARGETOS=linux
+ARG TARGETARCH
 ARG APP_VERSION=vdev
 
 # Copy source and resolve dependencies
@@ -14,7 +16,7 @@ COPY internal/ internal/
 COPY web/ web/
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
       -ldflags="-s -w -X api_monitor/internal/bootstrap.appVersion=${APP_VERSION}" \
       -o /app/api-monitor .
 
