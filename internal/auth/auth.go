@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ type FailureScope string
 const (
 	FailureScopeToken FailureScope = "token"
 	FailureScopeLogin FailureScope = "login"
+	FailureScopeProxy FailureScope = "proxy"
 )
 
 type AuthFailurePolicy struct {
@@ -42,6 +44,7 @@ type AuthFailureProtector struct {
 	loginPolicy AuthFailurePolicy
 	tokenFails  map[string]*AuthFailureEntry
 	loginFails  map[string]*AuthFailureEntry
+	proxyFails  map[string]*AuthFailureEntry
 	now         func() time.Time
 }
 
@@ -69,6 +72,7 @@ func NewAuthFailureProtectorWithNow(tokenPolicy, loginPolicy AuthFailurePolicy, 
 		loginPolicy: normalizeAuthFailurePolicy(loginPolicy, time.Minute, 8, 30*time.Minute),
 		tokenFails:  make(map[string]*AuthFailureEntry),
 		loginFails:  make(map[string]*AuthFailureEntry),
+		proxyFails:  make(map[string]*AuthFailureEntry),
 		now:         nowFn,
 	}
 }
@@ -193,10 +197,14 @@ func (p *AuthFailureProtector) isEntryExpired(entry *AuthFailureEntry, now time.
 }
 
 func (p *AuthFailureProtector) bucket(scope FailureScope) (map[string]*AuthFailureEntry, AuthFailurePolicy) {
-	if scope == FailureScopeLogin {
+	switch scope {
+	case FailureScopeLogin:
 		return p.loginFails, p.loginPolicy
+	case FailureScopeProxy:
+		return p.proxyFails, p.tokenPolicy
+	default:
+		return p.tokenFails, p.tokenPolicy
 	}
-	return p.tokenFails, p.tokenPolicy
 }
 
 func WriteBlockedAuthResponse(w http.ResponseWriter, retryAfter time.Duration) {
@@ -351,35 +359,40 @@ func constantTimeEqual(a, b string) bool {
 }
 
 func authenticateRequestRole(r *http.Request) (AuthRole, bool) {
+	role, ok, _ := authenticateRequestRoleDetail(r)
+	return role, ok
+}
+
+func authenticateRequestRoleDetail(r *http.Request) (AuthRole, bool, bool) {
 	adminToken := GetAdminAuthToken()
 	visitorToken := GetVisitorAuthToken()
 	if adminToken == "" {
-		return AuthRoleUnknown, false
+		return AuthRoleUnknown, false, false
 	}
 
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if constantTimeEqual(auth, "Bearer "+adminToken) {
-		return AuthRoleAdmin, true
+		return AuthRoleAdmin, true, false
 	}
 	if visitorToken != "" && constantTimeEqual(auth, "Bearer "+visitorToken) {
-		return AuthRoleVisitor, true
+		return AuthRoleVisitor, true, false
 	}
 
 	if r.Method == http.MethodGet && r.URL.Path == "/api/events" {
 		queryToken := strings.TrimSpace(r.URL.Query().Get("token"))
 		if constantTimeEqual(queryToken, adminToken) {
-			return AuthRoleAdmin, true
+			return AuthRoleAdmin, true, false
 		}
 		if visitorToken != "" && constantTimeEqual(queryToken, visitorToken) {
-			return AuthRoleVisitor, true
+			return AuthRoleVisitor, true, false
 		}
 	}
 
 	if IsVisitorModeEnabled() && visitorToken == "" && (auth == "" || strings.EqualFold(auth, "Bearer")) {
-		return AuthRoleVisitor, true
+		return AuthRoleVisitor, true, true
 	}
 
-	return AuthRoleUnknown, false
+	return AuthRoleUnknown, false, false
 }
 
 func AuthAnyMiddleware(next http.Handler) http.Handler {
@@ -393,9 +406,11 @@ func AuthAnyMiddleware(next http.Handler) http.Handler {
 			WriteBlockedAuthResponse(w, retryAfter)
 			return
 		}
-		role, ok := authenticateRequestRole(r)
+		role, ok, anonymous := authenticateRequestRoleDetail(r)
 		if ok {
-			GlobalAuthFailureProtector.Clear(FailureScopeToken, clientIP)
+			if !anonymous && role == AuthRoleAdmin {
+				GlobalAuthFailureProtector.Clear(FailureScopeToken, clientIP)
+			}
 			next.ServeHTTP(w, WithAuthRole(r, role))
 			return
 		}
@@ -432,6 +447,36 @@ func AdminSessionTokenFromRequest(r *http.Request) string {
 		return ""
 	}
 	return strings.TrimSpace(c.Value)
+}
+
+func isMutatingHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateSameOriginForMutation rejects cross-site browser requests on cookie-authenticated mutations.
+func ValidateSameOriginForMutation(r *http.Request) bool {
+	if r == nil || !isMutatingHTTPMethod(r.Method) {
+		return true
+	}
+	if secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secFetchSite == "cross-site" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		if r.Host != "" && !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func requestIsSecure(r *http.Request) bool {

@@ -71,6 +71,7 @@ func rewriteGeminiPathWithUpstreamModel(proxyPath, upstreamModel string) (string
 	}
 
 	upstreamModel = strings.TrimSpace(upstreamModel)
+	upstreamModel = strings.TrimPrefix(upstreamModel, "models/")
 	if upstreamModel == "" {
 		return "", fmt.Errorf("empty upstream model")
 	}

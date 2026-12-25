@@ -8,29 +8,41 @@ import (
 	"time"
 )
 
+const defaultMaxSSESubscribers = 256
+
 type SSEBus struct {
-	mu          sync.Mutex
-	subscribers map[chan string]struct{}
-	closed      bool
+	mu             sync.Mutex
+	subscribers    map[chan string]struct{}
+	closed         bool
+	maxSubscribers int
 }
 
 func NewSSEBus() *SSEBus {
 	return &SSEBus{
-		subscribers: make(map[chan string]struct{}),
+		subscribers:    make(map[chan string]struct{}),
+		maxSubscribers: defaultMaxSSESubscribers,
 	}
 }
 
-func (b *SSEBus) subscribe() chan string {
+func (b *SSEBus) subscribe() (chan string, bool) {
 	ch := make(chan string, 64)
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		close(ch)
-		return ch
+		return ch, true
+	}
+	limit := b.maxSubscribers
+	if limit <= 0 {
+		limit = defaultMaxSSESubscribers
+	}
+	if len(b.subscribers) >= limit {
+		b.mu.Unlock()
+		return nil, false
 	}
 	b.subscribers[ch] = struct{}{}
 	b.mu.Unlock()
-	return ch
+	return ch, true
 }
 
 func (b *SSEBus) unsubscribe(ch chan string) {
@@ -84,13 +96,17 @@ func (b *SSEBus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ch, accepted := b.subscribe()
+	if !accepted {
+		http.Error(w, "too many concurrent event streams", http.StatusServiceUnavailable)
+		return
+	}
+	defer b.unsubscribe(ch)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
-	ch := b.subscribe()
-	defer b.unsubscribe(ch)
 
 	if _, err := fmt.Fprint(w, "event: connected\ndata: ok\n\n"); err != nil {
 		log.Printf("[sse] initial write failed: %v", err)

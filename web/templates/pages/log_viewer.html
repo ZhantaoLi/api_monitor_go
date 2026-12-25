@@ -101,8 +101,8 @@
                     x-text="log.status_code || (log.success ? 200 : 'ERR')"></span>
                   <span class="text-zinc-500" x-text="log.protocol"></span>
                 </div>
-                <span class="font-mono" :class="log.duration > 2 ? 'text-orange-500' : 'text-zinc-500'"
-                  x-text="log.duration.toFixed(2) + 's'"></span>
+                <span class="font-mono" :class="(typeof log.duration === 'number' && log.duration > 2) ? 'text-orange-500' : 'text-zinc-500'"
+                  x-text="typeof log.duration === 'number' ? log.duration.toFixed(2) + 's' : '-'"></span>
               </div>
             </div>
           </div>
@@ -152,7 +152,7 @@
                   <span x-text="selectedLog.success ? 'SUCCESS' : 'FAILED'"></span>
                 </span>
                 <span class="font-mono text-xs text-zinc-500"
-                  x-text="selectedLog.duration.toFixed(3) + 's latency'"></span>
+                  x-text="typeof selectedLog.duration === 'number' ? selectedLog.duration.toFixed(3) + 's latency' : '-'"></span>
               </div>
             </div>
 

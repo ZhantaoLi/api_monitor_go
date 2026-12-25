@@ -19,9 +19,10 @@ function logViewer() {
         async refresh() {
             this.loading = true;
             try {
+                const encodedId = encodeURIComponent(this.targetId);
                 const [tRes, lRes] = await Promise.all([
-                    Utils.authFetch(`/api/targets/${this.targetId}`),
-                    Utils.authFetch(`/api/targets/${this.targetId}/logs?limit=100&scope=latest`)
+                    Utils.authFetch(`/api/targets/${encodedId}`),
+                    Utils.authFetch(`/api/targets/${encodedId}/logs?limit=100&scope=latest`)
                 ]);
 
                 if (tRes.ok) {
@@ -32,10 +33,20 @@ function logViewer() {
                 // Handle logs
                 if (lRes.ok) {
                     const data = await lRes.json();
-                    this.logs = (data.items || []).map(l => ({
-                        ...l,
-                        tool_calls: typeof l.tool_calls === 'string' ? JSON.parse(l.tool_calls) : l.tool_calls
-                    }));
+                    this.logs = (data.items || []).map(l => {
+                        let parsedToolCalls = l.tool_calls;
+                        if (typeof l.tool_calls === 'string') {
+                            try {
+                                parsedToolCalls = JSON.parse(l.tool_calls);
+                            } catch (_) {
+                                parsedToolCalls = [];
+                            }
+                        }
+                        return {
+                            ...l,
+                            tool_calls: parsedToolCalls
+                        };
+                    });
 
                     // Select first if none selected (desktop only)
                     if (!this.selectedId && this.logs.length > 0 && window.innerWidth >= 768) {
@@ -72,7 +83,7 @@ function logViewer() {
             const success = this.logs.filter(l => l.success).length;
             const rate = total ? Math.round((success / total) * 100) : 0;
 
-            const successLogs = this.logs.filter(l => l.success);
+            const successLogs = this.logs.filter(l => l.success && typeof l.duration === 'number');
             const avg = successLogs.length
                 ? (successLogs.reduce((a, b) => a + b.duration, 0) / successLogs.length).toFixed(3)
                 : '0.000';

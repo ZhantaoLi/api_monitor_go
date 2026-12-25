@@ -154,21 +154,30 @@ async function fetchLogs(targetId) {
 
     try {
         // Fetch last 500 logs ?limit=500
-        const res = await Utils.authFetch(`/api/targets/${targetId}/logs?limit=500`);
+        const res = await Utils.authFetch(`/api/targets/${encodeURIComponent(targetId)}/logs?limit=500`);
         if (!res.ok) throw new Error('Failed to fetch logs');
 
         const data = await res.json();
-        logs = data.items.map(l => ({
-            ...l,
-            // Ensure numeric fields
-            duration: typeof l.duration === 'number' ? l.duration : 0,
-            ttfb: typeof l.ttfb === 'number' ? l.ttfb : 0,
-            ping: typeof l.ping === 'number' ? l.ping : 0,
-            timestamp: l.timestamp || 0,
-            success: !!l.success,
-            // Parse tool_calls if string
-            tool_calls: typeof l.tool_calls === 'string' ? JSON.parse(l.tool_calls) : l.tool_calls
-        }));
+        logs = (data.items || []).map(l => {
+            let parsedToolCalls = l.tool_calls;
+            if (typeof l.tool_calls === 'string') {
+                try {
+                    parsedToolCalls = JSON.parse(l.tool_calls);
+                } catch (_) {
+                    parsedToolCalls = [];
+                }
+            }
+            return {
+                ...l,
+                // Ensure numeric fields
+                duration: typeof l.duration === 'number' ? l.duration : 0,
+                ttfb: typeof l.ttfb === 'number' ? l.ttfb : 0,
+                ping: typeof l.ping === 'number' ? l.ping : 0,
+                timestamp: l.timestamp || 0,
+                success: !!l.success,
+                tool_calls: parsedToolCalls
+            };
+        });
 
         if (logs.length > 0) {
             document.getElementById('loadingState').classList.add('hidden');

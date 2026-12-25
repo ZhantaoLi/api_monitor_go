@@ -512,9 +512,7 @@
         collectGeneralPayload() {
             const apiMonitorTokenAdmin = String(dom.byId('api-monitor-token-admin')?.value || '').trim();
             const visitorModeEnabled = !!dom.byId('visitor-mode-toggle')?.checked;
-            const apiMonitorTokenVisitor = visitorModeEnabled
-                ? String(dom.byId('api-monitor-token-visitor')?.value || '').trim()
-                : '';
+            const apiMonitorTokenVisitor = String(dom.byId('api-monitor-token-visitor')?.value || '').trim();
             const token = String(dom.byId('proxy-master-token')?.value || '').trim();
             const cleanupEnabled = !!dom.byId('log-cleanup-enabled')?.checked;
             const maxMB = parseIntStrict(dom.byId('log-max-size-mb')?.value, 500);

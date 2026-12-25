@@ -73,8 +73,9 @@ func TestTrustProxyHeadersFlagZeroValueDefaultsToDisabled(t *testing.T) {
 }
 
 func TestClientIPFromRequestPriority(t *testing.T) {
+	prev := IsTrustProxyHeadersEnabled()
 	SetTrustProxyHeaders(true)
-	t.Cleanup(func() { SetTrustProxyHeaders(true) })
+	t.Cleanup(func() { SetTrustProxyHeaders(prev) })
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	req.RemoteAddr = "10.0.0.9:4567"
@@ -94,8 +95,9 @@ func TestClientIPFromRequestPriority(t *testing.T) {
 }
 
 func TestClientIPFromRequest_IgnoresProxyHeadersWhenDisabled(t *testing.T) {
+	prev := IsTrustProxyHeadersEnabled()
 	SetTrustProxyHeaders(false)
-	t.Cleanup(func() { SetTrustProxyHeaders(true) })
+	t.Cleanup(func() { SetTrustProxyHeaders(prev) })
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	req.RemoteAddr = "10.0.0.9:4567"
@@ -109,8 +111,9 @@ func TestClientIPFromRequest_IgnoresProxyHeadersWhenDisabled(t *testing.T) {
 }
 
 func TestSetAdminSessionCookie_DoesNotTrustForwardedHTTPSWhenDisabled(t *testing.T) {
+	prev := IsTrustProxyHeadersEnabled()
 	SetTrustProxyHeaders(false)
-	t.Cleanup(func() { SetTrustProxyHeaders(true) })
+	t.Cleanup(func() { SetTrustProxyHeaders(prev) })
 
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/api/admin/login", nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -255,8 +258,9 @@ func TestSetAdminSessionCookie_UsesSecureForTLSRequest(t *testing.T) {
 }
 
 func TestSetAdminSessionCookie_UsesSecureForForwardedHTTPSRequest(t *testing.T) {
+	prev := IsTrustProxyHeadersEnabled()
 	SetTrustProxyHeaders(true)
-	t.Cleanup(func() { SetTrustProxyHeaders(true) })
+	t.Cleanup(func() { SetTrustProxyHeaders(prev) })
 
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/api/admin/login", nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -363,5 +367,118 @@ func TestAuthAnyMiddleware_AnonymousVisitorAllowsEmptyBearer(t *testing.T) {
 	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected anonymous visitor with empty Bearer to pass, got=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestAuthAnyMiddleware_AnonymousDoesNotClearTokenFailures(t *testing.T) {
+	SetAuthTokens("admin-token", "")
+	SetVisitorModeEnabled(true)
+	t.Cleanup(func() { SetVisitorModeEnabled(false) })
+
+	orig := GlobalAuthFailureProtector
+	defer func() { GlobalAuthFailureProtector = orig }()
+	GlobalAuthFailureProtector = NewAuthFailureProtectorWithNow(
+		AuthFailurePolicy{Window: time.Minute, MaxFailures: 2, BlockFor: 10 * time.Minute},
+		AuthFailurePolicy{Window: time.Minute, MaxFailures: 2, BlockFor: 10 * time.Minute},
+		time.Now,
+	)
+
+	handler := AuthAnyMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1st failed attempt
+	bad1 := httptest.NewRequest(http.MethodGet, "/api/targets", nil)
+	bad1.RemoteAddr = "11.22.33.44:1234"
+	bad1.Header.Set("Authorization", "Bearer wrong")
+	rr1 := httptest.NewRecorder()
+	handler.ServeHTTP(rr1, bad1)
+	if rr1.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong token, got=%d", rr1.Code)
+	}
+
+	// Anonymous request succeeds, but must NOT reset FailureScopeToken
+	anon := httptest.NewRequest(http.MethodGet, "/api/targets", nil)
+	anon.RemoteAddr = "11.22.33.44:1234"
+	rrAnon := httptest.NewRecorder()
+	handler.ServeHTTP(rrAnon, anon)
+	if rrAnon.Code != http.StatusOK {
+		t.Fatalf("expected 200 on anonymous visitor request, got=%d", rrAnon.Code)
+	}
+
+	// 2nd failed attempt reaches threshold (2) and blocks
+	bad2 := httptest.NewRequest(http.MethodGet, "/api/targets", nil)
+	bad2.RemoteAddr = "11.22.33.44:1234"
+	bad2.Header.Set("Authorization", "Bearer wrong-again")
+	rr2 := httptest.NewRecorder()
+	handler.ServeHTTP(rr2, bad2)
+	if rr2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on 2nd wrong token, got=%d", rr2.Code)
+	}
+
+	blockedReq := httptest.NewRequest(http.MethodGet, "/api/targets", nil)
+	blockedReq.RemoteAddr = "11.22.33.44:1234"
+	rr3 := httptest.NewRecorder()
+	handler.ServeHTTP(rr3, blockedReq)
+	if rr3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 2 failed attempts across anonymous request, got=%d", rr3.Code)
+	}
+}
+
+func TestAuthFailureProtector_ProxyScopeIsolated(t *testing.T) {
+	p := NewAuthFailureProtectorWithNow(
+		AuthFailurePolicy{Window: time.Minute, MaxFailures: 1, BlockFor: 5 * time.Minute},
+		AuthFailurePolicy{Window: time.Minute, MaxFailures: 1, BlockFor: 5 * time.Minute},
+		time.Now,
+	)
+	ip := "12.34.56.78"
+	p.RecordFailure(FailureScopeProxy, ip)
+	if blocked, _ := p.IsBlocked(FailureScopeProxy, ip); !blocked {
+		t.Fatalf("expected proxy scope to be blocked")
+	}
+	if blocked, _ := p.IsBlocked(FailureScopeToken, ip); blocked {
+		t.Fatalf("token scope should remain unblocked when proxy scope is blocked")
+	}
+}
+
+func TestAdminAPIMiddleware_RejectsCrossSiteMutation(t *testing.T) {
+	mgr := NewAdminSessionManager("admin-pass", time.Hour)
+	token, ok := mgr.Login("admin-pass")
+	if !ok {
+		t.Fatalf("login failed")
+	}
+	handler := AdminAPIMiddleware(mgr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	reqCross := httptest.NewRequest(http.MethodPost, "https://panel.example.com/api/proxy/keys", nil)
+	reqCross.Host = "panel.example.com"
+	reqCross.Header.Set("Origin", "https://evil.example.com")
+	reqCross.AddCookie(&http.Cookie{Name: AdminSessionCookieName, Value: token})
+	rrCross := httptest.NewRecorder()
+	handler.ServeHTTP(rrCross, reqCross)
+	if rrCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin mutation, got=%d", rrCross.Code)
+	}
+
+	reqSecFetch := httptest.NewRequest(http.MethodDelete, "https://panel.example.com/api/proxy/keys/1", nil)
+	reqSecFetch.Host = "panel.example.com"
+	reqSecFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqSecFetch.AddCookie(&http.Cookie{Name: AdminSessionCookieName, Value: token})
+	rrSecFetch := httptest.NewRecorder()
+	handler.ServeHTTP(rrSecFetch, reqSecFetch)
+	if rrSecFetch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got=%d", rrSecFetch.Code)
+	}
+
+	reqSame := httptest.NewRequest(http.MethodPost, "https://panel.example.com/api/proxy/keys", nil)
+	reqSame.Host = "panel.example.com"
+	reqSame.Header.Set("Origin", "https://panel.example.com")
+	reqSame.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqSame.AddCookie(&http.Cookie{Name: AdminSessionCookieName, Value: token})
+	rrSame := httptest.NewRecorder()
+	handler.ServeHTTP(rrSame, reqSame)
+	if rrSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin mutation, got=%d", rrSame.Code)
 	}
 }

@@ -247,3 +247,47 @@ func TestTruncStrPreservesValidUTF8(t *testing.T) {
 		t.Fatalf("truncStr(%q, 5) = %q, want %q", in, out, "你")
 	}
 }
+
+func TestDetectOneGeminiTrimsLeadingModelsPrefixAndUsesLargerTokenBudget(t *testing.T) {
+	var gotPath string
+	var gotMaxTokens float64
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if genCfg, ok := payload["generationConfig"].(map[string]any); ok {
+			gotMaxTokens, _ = genCfg["maxOutputTokens"].(float64)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{{
+				"content": map[string]any{
+					"parts": []map[string]any{{"text": "OK"}},
+				},
+			}},
+		})
+	}))
+	defer server.Close()
+
+	ms := &MonitorService{}
+	target := &sqlite.Target{
+		Name:      "gem",
+		BaseURL:   server.URL,
+		APIKey:    "sk-gem",
+		TimeoutS:  5,
+		VerifySSL: true,
+		Prompt:    "hi",
+	}
+
+	res := ms.detectOne(target, "models/gemini-2.5-pro", server.Client(), 0)
+	if !res.Success {
+		t.Fatalf("gemini detection failed: %v", res.Error)
+	}
+	if gotPath != "/v1beta/models/gemini-2.5-pro:generateContent" {
+		t.Fatalf("unexpected gemini path: %q", gotPath)
+	}
+	if gotMaxTokens < 256 {
+		t.Fatalf("expected maxOutputTokens >= 256 for thinking models, got=%v", gotMaxTokens)
+	}
+}

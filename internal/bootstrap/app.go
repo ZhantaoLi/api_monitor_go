@@ -29,6 +29,11 @@ func initDatabase(cfg appConfig) (*storesqlite.Database, bool, int, string, stri
 	if err := db.EnsureProxySchema(); err != nil {
 		log.Fatalf("proxy schema init failed: %v", err)
 	}
+	if cleaned, err := db.MarkInterruptedRunsError(); err != nil {
+		log.Printf("[main] mark interrupted runs failed: %v", err)
+	} else if cleaned > 0 {
+		log.Printf("[main] marked %d interrupted running runs as error", cleaned)
+	}
 	for _, item := range []struct{ key, val string }{
 		{admin.SettingLogCleanupEnabled, strconv.FormatBool(cfg.LogCleanupEnabled)},
 		{admin.SettingLogMaxSizeMB, strconv.Itoa(cfg.LogMaxSizeMB)},
@@ -253,6 +258,8 @@ func Start(webFS fs.FS) {
 
 	log.Println("[main] waiting for running detections to finish...")
 	monitorSvc.WaitDetections()
+	log.Println("[main] waiting for proxy usage updates to finish...")
+	proxyHandler.Wait()
 	log.Println("[main] closing database...")
 	if err := db.Close(); err != nil {
 		log.Printf("[main] database close error: %v", err)

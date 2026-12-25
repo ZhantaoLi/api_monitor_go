@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"fmt"
 
 	"api_monitor/internal/admin"
@@ -85,6 +86,10 @@ func (a adminMonitorAdapter) UpdateLogCleanupConfig(enabled bool, maxMB int) {
 }
 
 func (a adminMonitorAdapter) FetchModels(target *admin.Target) ([]string, error) {
+	return a.FetchModelsWithContext(context.Background(), target)
+}
+
+func (a adminMonitorAdapter) FetchModelsWithContext(ctx context.Context, target *admin.Target) ([]string, error) {
 	if target == nil {
 		return nil, nil
 	}
@@ -98,7 +103,7 @@ func (a adminMonitorAdapter) FetchModels(target *admin.Target) ([]string, error)
 	if fullTarget == nil {
 		return nil, fmt.Errorf("target not found")
 	}
-	return a.monitor.FetchModels(fullTarget)
+	return a.monitor.FetchModelsWithContext(ctx, fullTarget)
 }
 
 func convertAdminTarget(target *storesqlite.Target) admin.Target {

@@ -107,6 +107,10 @@ func (h *AdminHandler) requireSession(w http.ResponseWriter, r *http.Request) bo
 		auth.WriteJSON(w, http.StatusUnauthorized, map[string]any{"detail": "admin login required"})
 		return false
 	}
+	if !auth.ValidateSameOriginForMutation(r) {
+		auth.WriteJSON(w, http.StatusForbidden, map[string]any{"detail": "cross-origin request blocked"})
+		return false
+	}
 	return true
 }
 

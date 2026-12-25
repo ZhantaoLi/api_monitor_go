@@ -121,8 +121,8 @@ func resolveRuntimeSecret(db settingsStore, envName, settingKey, randomPrefix st
 }
 
 func resolveOptionalRuntimeSecret(db settingsStore, envName, settingKey string) (string, bool, error) {
-	if envValue, ok := os.LookupEnv(envName); ok {
-		return strings.TrimSpace(envValue), false, nil
+	if envValue := strings.TrimSpace(os.Getenv(envName)); envValue != "" {
+		return envValue, false, nil
 	}
 
 	stored, ok, err := db.GetSetting(settingKey)

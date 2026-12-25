@@ -75,6 +75,7 @@ function dashboard() {
         async loadData() {
             try {
                 const res = await Utils.authFetch('/api/targets');
+                if (!res.ok) return;
                 const data = await res.json();
                 this.targets = data.items || [];
                 const permissions = data.permissions || {};
@@ -220,17 +221,21 @@ function dashboard() {
 
                 this.closeModal();
 
-                // If creating new target, run immediately
+                // If creating new target, refresh list and trigger check when permitted
                 if (!this.editingId && newItem && newItem.id) {
-                    this.runTarget(newItem.id);
+                    await this.loadData();
+                    if (this.authRole === 'admin' || newItem.can_operate) {
+                        this.runTarget(newItem.id);
+                    }
                 } else if (this.editingId && (
                     this.form.base_url !== this._editOriginalUrl ||
                     this.form.api_key !== this._editOriginalKey
                 )) {
                     // Key or URL changed, re-check immediately
+                    await this.loadData();
                     this.runTarget(this.editingId);
                 } else {
-                    this.loadData();
+                    await this.loadData();
                 }
             } catch (e) {
                 this.formError = e.message;

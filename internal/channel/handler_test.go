@@ -447,4 +447,46 @@ func TestValidateTargetPayloadRejectsUnsafeURLSchemes(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected valid http(s) URLs to pass, got=%v", err)
 	}
+	if err := validateTargetPayload(map[string]any{
+		"name": "bad/name",
+	}); err == nil {
+		t.Fatalf("expected channel name containing '/' to be rejected")
+	}
+	if err := validateTargetPayload(map[string]any{
+		"base_url": "http://:8080",
+	}); err == nil {
+		t.Fatalf("expected empty-hostname URL to be rejected")
+	}
+}
+
+func TestCreateTargetRejectsPrivateURLForVisitor(t *testing.T) {
+	store := &stubStore{}
+	h := NewHandler(store, stubMonitor{}, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/targets", bytes.NewBufferString(`{
+		"name":"local",
+		"base_url":"http://127.0.0.1:8080",
+		"api_key":"secret"
+	}`))
+	req = auth.WithAuthRole(req, auth.AuthRoleVisitor)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+
+	h.CreateTarget(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for visitor private base_url, got=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(store.createCalls) != 0 {
+		t.Fatalf("store should not be called for blocked visitor SSRF URL")
+	}
+}
+
+func TestMaskAPIKeyHidesShortKeys(t *testing.T) {
+	if got := maskAPIKey("123456789"); got != "****" {
+		t.Fatalf("short key should mask to ****, got=%q", got)
+	}
+	if got := maskAPIKey("sk-1234567890abcdef"); got != "sk-1****cdef" {
+		t.Fatalf("unexpected mask for long key: %q", got)
+	}
 }
