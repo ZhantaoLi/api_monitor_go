@@ -166,6 +166,10 @@ func AdminAPIMiddleware(admin *AdminSessionManager, next http.Handler) http.Hand
 			WriteJSON(w, http.StatusUnauthorized, map[string]any{"detail": "admin login required"})
 			return
 		}
+		if !ValidateSameOriginForMutation(r) {
+			WriteJSON(w, http.StatusForbidden, map[string]any{"detail": "cross-origin request blocked"})
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

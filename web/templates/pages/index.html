@@ -157,7 +157,7 @@
                 <!-- Right Side: Stats & Chevron -->
                 <div class="flex items-center gap-6">
                   <div class="hidden xl:flex items-center gap-1.5 mr-1"
-                    x-data="{ c: channelModelCounts(t) }" x-show="c.total > 0">
+                    x-data="{ get c() { return channelModelCounts(t); } }" x-show="c.total > 0">
                     <span x-show="c.openai > 0"
                       class="px-2 py-1 rounded-md text-xxs font-semibold whitespace-nowrap bg-indigo-50 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-400/20">
                       OpenAI <span x-text="c.openai"></span>
@@ -231,9 +231,10 @@
                     </button>
                     <button @click.stop="copyConfig(t).then(() => {
                         const btn = $el;
-                        const orig = btn.innerHTML;
+                        if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+                        if (btn._copyTimer) clearTimeout(btn._copyTimer);
                         btn.innerHTML = '<i class=\'ph-bold ph-check text-green-500\'></i>';
-                        setTimeout(() => btn.innerHTML = orig, 1500);
+                        btn._copyTimer = setTimeout(() => { btn.innerHTML = btn.dataset.origHtml; btn._copyTimer = null; }, 1500);
                       })"
                       class="p-1.5 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-500 transition-colors">
                       <i class="ph-bold ph-copy"></i>
@@ -395,6 +396,7 @@
         </button>
       </div>
     </div>
+  </main>
 
   <!-- Modal -->
   <div x-cloak x-show="modalOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4"

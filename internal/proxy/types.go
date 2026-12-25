@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 )
 
 const (
@@ -68,11 +69,23 @@ type AdminStore interface {
 }
 
 type Handler struct {
-	store Store
+	store    Store
+	usageWG  sync.WaitGroup
+	usageSem chan struct{}
 }
 
 func NewHandler(store Store) *Handler {
-	return &Handler{store: store}
+	return &Handler{
+		store:    store,
+		usageSem: make(chan struct{}, 16),
+	}
+}
+
+func (h *Handler) Wait() {
+	if h == nil {
+		return
+	}
+	h.usageWG.Wait()
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

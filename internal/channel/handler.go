@@ -1,11 +1,14 @@
 package channel
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -145,7 +148,22 @@ func isValidHTTPURL(raw string) bool {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	return (scheme == "http" || scheme == "https") && u.Host != ""
+	return (scheme == "http" || scheme == "https") && u.Host != "" && u.Hostname() != ""
+}
+
+func isPrivateOrLocalHost(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	return false
 }
 
 func validateTargetPayload(payload map[string]any) error {
@@ -153,6 +171,9 @@ func validateTargetPayload(payload map[string]any) error {
 		s := strings.TrimSpace(stringFromAny(v, ""))
 		if s == "" || len(s) > 128 {
 			return fmt.Errorf("name must be 1-128 chars")
+		}
+		if strings.Contains(s, "/") {
+			return fmt.Errorf("name must not contain '/'")
 		}
 	}
 	if v, ok := payload["base_url"]; ok {
@@ -255,10 +276,10 @@ func validateTargetPayload(payload map[string]any) error {
 }
 
 func maskAPIKey(key string) string {
-	if len(key) <= 8 {
-		return strings.Repeat("*", len(key))
+	if len(key) <= 12 {
+		return "****"
 	}
-	return key[:4] + strings.Repeat("*", len(key)-8) + key[len(key)-4:]
+	return key[:4] + "****" + key[len(key)-4:]
 }
 
 func attachModelHistory(models []storesqlite.ModelStatus, historyByModel map[string][]storesqlite.ModelHistoryPoint) {
@@ -498,7 +519,14 @@ func (h *Handler) GetTargetModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	models, err := h.monitor.FetchModels(target)
+	var models []string
+	if ctxFetcher, ok := h.monitor.(interface {
+		FetchModelsWithContext(ctx context.Context, target *storesqlite.Target) ([]string, error)
+	}); ok {
+		models, err = ctxFetcher.FetchModelsWithContext(r.Context(), target)
+	} else {
+		models, err = h.monitor.FetchModels(target)
+	}
 	if err != nil {
 		auth.WriteJSON(w, http.StatusBadGateway, map[string]any{"detail": "failed to fetch models from upstream: " + err.Error()})
 		return
@@ -589,6 +617,10 @@ func (h *Handler) CreateTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateTargetPayload(payload); err != nil {
 		auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	if auth.AuthRoleFromRequest(r) != auth.AuthRoleAdmin && strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_UPSTREAMS")) != "1" && isPrivateOrLocalHost(baseURL) {
+		auth.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "base_url cannot target private or local addresses"})
 		return
 	}
 	target, err := h.store.CreateTarget(payload)

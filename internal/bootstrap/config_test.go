@@ -60,3 +60,46 @@ func TestLoadConfigInvalidIntervalFallsBack(t *testing.T) {
 		t.Fatalf("DefaultIntervalMin = %d, want 30", cfg.DefaultIntervalMin)
 	}
 }
+
+type fakeSettingsStore struct {
+	data map[string]string
+}
+
+func (f *fakeSettingsStore) GetSetting(key string) (string, bool, error) {
+	v, ok := f.data[key]
+	return v, ok, nil
+}
+
+func (f *fakeSettingsStore) SetSetting(key, value string) error {
+	if f.data == nil {
+		f.data = map[string]string{}
+	}
+	f.data[key] = value
+	return nil
+}
+
+func TestResolveOptionalRuntimeSecret_EmptyEnvFallsBackToDB(t *testing.T) {
+	store := &fakeSettingsStore{
+		data: map[string]string{
+			"runtime_api_monitor_visitor_token": "persisted-visitor-secret",
+		},
+	}
+
+	t.Setenv("API_MONITOR_TOKEN_VISITOR", "")
+	got, _, err := resolveOptionalRuntimeSecret(store, "API_MONITOR_TOKEN_VISITOR", "runtime_api_monitor_visitor_token")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "persisted-visitor-secret" {
+		t.Fatalf("empty env var should fall back to DB token, got=%q", got)
+	}
+
+	t.Setenv("API_MONITOR_TOKEN_VISITOR", "env-override-secret")
+	got2, _, err := resolveOptionalRuntimeSecret(store, "API_MONITOR_TOKEN_VISITOR", "runtime_api_monitor_visitor_token")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got2 != "env-override-secret" {
+		t.Fatalf("non-empty env var should override DB token, got=%q", got2)
+	}
+}

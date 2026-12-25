@@ -455,11 +455,11 @@ func (h *Handler) resolveProxyModel(key *ProxyKey, requestedModel string, reques
 	}
 	for _, c := range channelCandidates {
 		for _, ms := range statusByTarget[c.ID] {
-			if ms.Success && ms.Model == dbModel {
+			if ms.Success && (ms.Model == dbModel || ms.Model == requestedModel) {
 				return &proxyResolvedModel{
 					RequestedModel: requestedModel,
 					Target:         c,
-					UpstreamModel:  dbModel,
+					UpstreamModel:  ms.Model,
 				}, nil
 			}
 		}
@@ -469,19 +469,19 @@ func (h *Handler) resolveProxyModel(key *ProxyKey, requestedModel string, reques
 
 func (h *Handler) authenticateProxyWithRateLimit(w http.ResponseWriter, r *http.Request) (*ProxyKey, bool) {
 	clientIP := auth.ClientIPFromRequest(r)
-	if blocked, retryAfter := auth.GlobalAuthFailureProtector.IsBlocked(auth.FailureScopeToken, clientIP); blocked {
+	if blocked, retryAfter := auth.GlobalAuthFailureProtector.IsBlocked(auth.FailureScopeProxy, clientIP); blocked {
 		auth.WriteBlockedAuthResponse(w, retryAfter)
 		return nil, false
 	}
 	key, err := h.authenticateProxyRequest(r)
 	if err != nil {
 		if errors.Is(err, errProxyInvalidAuthHeader) || errors.Is(err, errProxyInvalidKey) {
-			auth.GlobalAuthFailureProtector.RecordFailure(auth.FailureScopeToken, clientIP)
+			auth.GlobalAuthFailureProtector.RecordFailure(auth.FailureScopeProxy, clientIP)
 		}
 		writeProxyAuthError(w, err)
 		return nil, false
 	}
-	auth.GlobalAuthFailureProtector.Clear(auth.FailureScopeToken, clientIP)
+	auth.GlobalAuthFailureProtector.Clear(auth.FailureScopeProxy, clientIP)
 	return key, true
 }
 
@@ -625,7 +625,7 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 	reqCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	var headersReceived atomic.Bool
+	var headerState atomic.Int32 // 0=pending, 1=received, 2=timedout
 	var headerTimer *time.Timer
 	if streaming {
 		headerTimeout := time.Duration(target.TimeoutS * float64(time.Second))
@@ -633,7 +633,7 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 			headerTimeout = 30 * time.Second
 		}
 		headerTimer = time.AfterFunc(headerTimeout, func() {
-			if !headersReceived.Load() {
+			if headerState.CompareAndSwap(0, 2) {
 				cancel()
 			}
 		})
@@ -653,6 +653,7 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 	copyRequestHeaderIfPresent(upReq.Header, r.Header, "Accept-Encoding")
 	copyRequestHeaderIfPresent(upReq.Header, r.Header, "OpenAI-Beta")
 	copyRequestHeaderIfPresent(upReq.Header, r.Header, "Anthropic-Version")
+	copyRequestHeaderIfPresent(upReq.Header, r.Header, "Anthropic-Beta")
 	copyRequestHeaderIfPresent(upReq.Header, r.Header, "X-Goog-User-Project")
 	upReq.Header.Set("Authorization", "Bearer "+target.APIKey)
 	if r.URL.Path == "/v1/messages" && strings.TrimSpace(upReq.Header.Get("Anthropic-Version")) == "" {
@@ -666,7 +667,7 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 	}
 
 	upResp, err := newProxyHTTPClient(target.TimeoutS, target.VerifySSL, streaming).Do(upReq)
-	headersReceived.Store(true)
+	headerState.CompareAndSwap(0, 1)
 	if headerTimer != nil {
 		headerTimer.Stop()
 	}
@@ -676,20 +677,39 @@ func (h *Handler) handleProxyRequest(w http.ResponseWriter, r *http.Request, for
 	}
 	defer upResp.Body.Close()
 
+	shouldFlush := streaming || strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 	copyProxyResponseHeaders(w.Header(), upResp.Header)
+	if shouldFlush {
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
 	w.Header().Set("X-Proxy-Target-Id", strconv.Itoa(target.ID))
 	w.Header().Set("X-Proxy-Upstream-Model", resolved.UpstreamModel)
 	w.WriteHeader(upResp.StatusCode)
 	if key.ID > 0 {
 		keyID := key.ID
 		targetID := target.ID
-		go func() {
-			_ = h.store.TouchProxyKeyUsage(keyID, targetID)
-		}()
+		h.recordKeyUsageAsync(keyID, targetID)
 	}
-	shouldFlush := streaming || strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 	if err := copyProxyResponseBody(w, upResp.Body, shouldFlush); err != nil {
 		log.Printf("[proxy] copy response failed: %v", err)
+	}
+}
+
+func (h *Handler) recordKeyUsageAsync(keyID, targetID int) {
+	if h.usageSem == nil {
+		_ = h.store.TouchProxyKeyUsage(keyID, targetID)
+		return
+	}
+	select {
+	case h.usageSem <- struct{}{}:
+		h.usageWG.Add(1)
+		go func() {
+			defer h.usageWG.Done()
+			defer func() { <-h.usageSem }()
+			_ = h.store.TouchProxyKeyUsage(keyID, targetID)
+		}()
+	default:
+		// Drop best-effort usage update under extreme load instead of spawning unbounded goroutines.
 	}
 }
 

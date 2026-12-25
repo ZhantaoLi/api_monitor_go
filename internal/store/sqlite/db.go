@@ -152,6 +152,9 @@ func (d *Database) InitDB() error {
 		CREATE INDEX IF NOT EXISTS idx_runs_target_started
 		ON runs(target_id, started_at DESC);
 
+		CREATE INDEX IF NOT EXISTS idx_runs_target_status_started
+		ON runs(target_id, status, started_at DESC, id DESC);
+
 		CREATE INDEX IF NOT EXISTS idx_run_models_target_time
 		ON run_models(target_id, timestamp DESC);
 
@@ -961,7 +964,7 @@ func (d *Database) GetModelHistoriesBatch(targetIDs []int, points int) (map[int]
 				status_code,
 				ROW_NUMBER() OVER (
 					PARTITION BY target_id, model
-					ORDER BY COALESCE(timestamp, 0) DESC, id DESC
+					ORDER BY timestamp DESC, id DESC
 				) AS rn
 			FROM run_models
 			WHERE target_id IN (` + strings.Join(placeholders, ",") + `)
@@ -1163,18 +1166,35 @@ func (d *Database) ListRuns(targetID, limit int) ([]Run, error) {
 	return runs, rows.Err()
 }
 
-// GetLatestRun returns the most recent run for a target.
+// GetLatestRun returns the most recent completed run for a target.
 func (d *Database) GetLatestRun(targetID int) (*Run, error) {
 	conn := d.conn
 
 	row := conn.QueryRow(`
-		SELECT `+runColumns+` FROM runs WHERE target_id = ?
+		SELECT `+runColumns+` FROM runs WHERE target_id = ? AND status = 'completed'
 		ORDER BY started_at DESC, id DESC LIMIT 1`, targetID)
 	r, err := scanRun(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	return r, err
+}
+
+// MarkInterruptedRunsError marks any lingering status='running' runs as 'error' on startup.
+func (d *Database) MarkInterruptedRunsError() (int64, error) {
+	d.mu.Lock()
+	res, err := d.conn.Exec(`
+		UPDATE runs
+		SET status = 'error',
+		    ended_at = COALESCE(ended_at, started_at),
+		    error = COALESCE(error, 'interrupted by restart')
+		WHERE status = 'running'
+	`)
+	d.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // GetRun returns a specific run by target and run id.

@@ -245,4 +245,108 @@ func TestProxyStreamingFlushesChunksAndStripsTargetIDQuery(t *testing.T) {
 	if gotRawQuery != "foo=bar" {
 		t.Fatalf("expected remaining query params to be preserved, got=%q", gotRawQuery)
 	}
+	if rec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("expected X-Accel-Buffering=no for streaming response, got=%q", rec.Header().Get("X-Accel-Buffering"))
+	}
+	h.Wait()
+}
+
+func TestProxyResolvesModelWithChannelPrefixAndForwardsAnthropicBeta(t *testing.T) {
+	var gotUpstreamModel string
+	var gotAnthropicBeta string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAnthropicBeta = r.Header.Get("Anthropic-Beta")
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if m, ok := payload["model"].(string); ok {
+			gotUpstreamModel = m
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer upstream.Close()
+
+	store := &stubStore{
+		key: &ProxyKey{ID: 9},
+		targets: []Target{{
+			ID:               1,
+			Name:             "openai",
+			BaseURL:          upstream.URL,
+			APIKey:           "upstream-secret",
+			Enabled:          true,
+			TimeoutS:         5,
+			VerifySSL:        true,
+			AnthropicVersion: "2025-09-29",
+		}},
+		statuses: map[int][]ModelStatus{
+			1: {{Model: "openai/gpt-4o", Success: true}},
+		},
+	}
+	h := NewHandler(store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Anthropic-Beta", "prompt-caching-2024-07-31")
+	rec := httptest.NewRecorder()
+
+	h.ProxyMessages(rec, req)
+	h.Wait()
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unexpected status: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotUpstreamModel != "openai/gpt-4o" {
+		t.Fatalf("expected upstream model openai/gpt-4o, got=%q", gotUpstreamModel)
+	}
+	if gotAnthropicBeta != "prompt-caching-2024-07-31" {
+		t.Fatalf("expected Anthropic-Beta forwarded, got=%q", gotAnthropicBeta)
+	}
+}
+
+func TestProxyDoesNotFollowCrossHostRedirect(t *testing.T) {
+	var leakedKey string
+	otherHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedKey = r.Header.Get("X-Api-Key")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherHost.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherHost.URL+"/steal", http.StatusFound)
+	}))
+	defer upstream.Close()
+
+	store := &stubStore{
+		key: &ProxyKey{ID: 10},
+		targets: []Target{{
+			ID:               1,
+			Name:             "alpha",
+			BaseURL:          upstream.URL,
+			APIKey:           "super-secret-key",
+			Enabled:          true,
+			TimeoutS:         5,
+			VerifySSL:        true,
+			AnthropicVersion: "2025-09-29",
+		}},
+		statuses: map[int][]ModelStatus{
+			1: {{Model: "claude-sonnet", Success: true}},
+		},
+	}
+	h := NewHandler(store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"alpha/claude-sonnet","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	h.ProxyMessages(rec, req)
+	h.Wait()
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 passed back without following cross-host redirect, got=%d", rec.Code)
+	}
+	if leakedKey != "" {
+		t.Fatalf("X-Api-Key must not be leaked across hosts, got=%q", leakedKey)
+	}
 }

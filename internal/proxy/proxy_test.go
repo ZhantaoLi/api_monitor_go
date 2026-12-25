@@ -70,9 +70,21 @@ func TestRewriteGeminiPathWithUpstreamModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := "/v1beta/models/models/gemini-2.5-pro:streamGenerateContent"
+	want := "/v1beta/models/gemini-2.5-pro:streamGenerateContent"
 	if got != want {
 		t.Fatalf("rewrite mismatch: got=%s want=%s", got, want)
+	}
+
+	gotNested, err := rewriteGeminiPathWithUpstreamModel(
+		"/v1beta/models/my-channel/google/gemini-2.5-pro:generateContent",
+		"google/gemini-2.5-pro",
+	)
+	if err != nil {
+		t.Fatalf("unexpected nested error: %v", err)
+	}
+	wantNested := "/v1beta/models/google/gemini-2.5-pro:generateContent"
+	if gotNested != wantNested {
+		t.Fatalf("nested rewrite mismatch: got=%s want=%s", gotNested, wantNested)
 	}
 
 	if _, err := rewriteGeminiPathWithUpstreamModel("/v1/chat/completions", "gpt-4o"); err == nil {

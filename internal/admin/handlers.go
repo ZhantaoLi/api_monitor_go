@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -305,7 +306,16 @@ func (h *AdminHandler) AdminGetChannelModels(w http.ResponseWriter, r *http.Requ
 		auth.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "monitor is nil"})
 		return
 	}
-	models, err := h.Monitor.FetchModels(target)
+	var (
+		models []string
+	)
+	if ctxFetcher, ok := h.Monitor.(interface {
+		FetchModelsWithContext(ctx context.Context, target *Target) ([]string, error)
+	}); ok {
+		models, err = ctxFetcher.FetchModelsWithContext(r.Context(), target)
+	} else {
+		models, err = h.Monitor.FetchModels(target)
+	}
 	if err != nil {
 		auth.WriteJSON(w, http.StatusBadGateway, map[string]any{
 			"detail": "failed to fetch models from upstream: " + err.Error(),

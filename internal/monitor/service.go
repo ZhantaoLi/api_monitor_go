@@ -183,6 +183,19 @@ func httpClient(timeoutS float64, verifySSL bool) *http.Client {
 	return &http.Client{
 		Timeout:   time.Duration(timeoutS * float64(time.Second)),
 		Transport: &utlsTransport{insecureSkipVerify: !verifySSL},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return http.ErrUseLastResponse
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return http.ErrUseLastResponse
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
 	}
 }
 
@@ -223,7 +236,10 @@ func httpJSONWithContext(ctx context.Context, client *http.Client, method, reqUR
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, detectionResponseBodyMaxBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, detectionResponseBodyMaxBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read response body %s %s failed: %w", method, reqURL, err)
+	}
 	elapsedMs := int(time.Since(start).Milliseconds())
 	text := string(raw)
 
@@ -456,6 +472,8 @@ type MonitorService struct {
 	runCtx         context.Context
 	runCancel      context.CancelFunc
 	started        bool
+	stopping       bool
+	schedulerWG    sync.WaitGroup
 	wg             sync.WaitGroup
 }
 
@@ -531,9 +549,12 @@ func (ms *MonitorService) Start() {
 	ms.runCtx, ms.runCancel = context.WithCancel(context.Background())
 	stopCh := ms.stopCh
 	ms.started = true
+	ms.stopping = false
+	ms.schedulerWG.Add(1)
 	ms.mu.Unlock()
 
 	go func() {
+		defer ms.schedulerWG.Done()
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 		// Do an initial scan immediately
@@ -553,16 +574,22 @@ func (ms *MonitorService) Start() {
 // StopScheduler stops the periodic scan ticker and cancels in-flight detection requests.
 func (ms *MonitorService) StopScheduler() {
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
-	if ms.runCancel != nil {
-		ms.runCancel()
+	ms.stopping = true
+	runCancel := ms.runCancel
+	wasStarted := ms.started
+	if wasStarted {
+		close(ms.stopCh)
+		ms.started = false
 	}
-	if !ms.started {
-		return
+	ms.mu.Unlock()
+
+	if runCancel != nil {
+		runCancel()
 	}
-	close(ms.stopCh)
-	ms.started = false
-	log.Println("[monitor] scheduler stopped")
+	if wasStarted {
+		ms.schedulerWG.Wait()
+		log.Println("[monitor] scheduler stopped")
+	}
 }
 
 // WaitDetections blocks until all running detection goroutines have finished.
@@ -638,6 +665,10 @@ func (ms *MonitorService) TriggerTarget(targetID int, force bool) (bool, string)
 	}
 
 	ms.mu.Lock()
+	if ms.stopping {
+		ms.mu.Unlock()
+		return false, "service stopping"
+	}
 	if ms.runningTargets[targetID] {
 		ms.mu.Unlock()
 		return false, "target already running"
@@ -647,9 +678,9 @@ func (ms *MonitorService) TriggerTarget(targetID int, force bool) (bool, string)
 		return false, "max parallel targets reached"
 	}
 	ms.runningTargets[targetID] = true
+	ms.wg.Add(1)
 	ms.mu.Unlock()
 
-	ms.wg.Add(1)
 	go ms.runTargetSafe(target)
 	return true, "target started"
 }
@@ -726,6 +757,14 @@ func (ms *MonitorService) runTarget(target *sqlite.Target) {
 		models = models[:target.MaxModels]
 	}
 
+	// Open log file before spawning probe workers so an open error cannot leak goroutines.
+	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		markRunError("error", 0, 0, 0, fmt.Errorf("open log file failed: %w", err))
+		log.Printf("[monitor] run failed target=%s: open log file failed: %v", target.Name, err)
+		return
+	}
+
 	// Concurrent detection with semaphore
 	resultCh := make(chan DetectionResult, len(models))
 	sem := make(chan struct{}, ms.detectConcurrency)
@@ -759,12 +798,6 @@ func (ms *MonitorService) runTarget(target *sqlite.Target) {
 
 	// Collect results and write log file
 	var rows []DetectionResult
-	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		markRunError("error", 0, 0, 0, fmt.Errorf("open log file failed: %w", err))
-		log.Printf("[monitor] run failed target=%s: open log file failed: %v", target.Name, err)
-		return
-	}
 	writer := bufio.NewWriter(f)
 	var writeErr error
 	for row := range resultCh {
@@ -804,8 +837,12 @@ func (ms *MonitorService) runTarget(target *sqlite.Target) {
 		log.Printf("[monitor] target=%s log file write issue: %v", target.Name, writeErr)
 	}
 	if ctx.Err() != nil {
-		markRunError("error", len(rows), 0, 0, fmt.Errorf("detection cancelled: %w", ctx.Err()))
-		log.Printf("[monitor] run cancelled target=%s id=%d", target.Name, target.ID)
+		endedAt := float64(time.Now().UnixMilli()) / 1000.0
+		errStr := fmt.Sprintf("detection cancelled: %v", ctx.Err())
+		if err := ms.db.FinishRun(runID, "error", endedAt, len(rows), 0, 0, &errStr); err != nil {
+			log.Printf("[monitor] finish run(cancelled) failed target=%s run_id=%d: %v", target.Name, runID, err)
+		}
+		log.Printf("[monitor] run cancelled target=%s id=%d (preserving last target status)", target.Name, target.ID)
 		return
 	}
 
@@ -927,8 +964,13 @@ func (ms *MonitorService) getModelsWithContext(ctx context.Context, target *sqli
 
 // FetchModels fetches available models from the target's GET /v1/models endpoint.
 func (ms *MonitorService) FetchModels(target *sqlite.Target) ([]string, error) {
+	return ms.FetchModelsWithContext(context.Background(), target)
+}
+
+// FetchModelsWithContext fetches available models with request cancellation support.
+func (ms *MonitorService) FetchModelsWithContext(ctx context.Context, target *sqlite.Target) ([]string, error) {
 	client := httpClient(target.TimeoutS, target.VerifySSL)
-	return ms.getModels(target, client)
+	return ms.getModelsWithContext(ctx, target, client)
 }
 
 // measurePing measures TCP round-trip time to the target host.
@@ -1166,7 +1208,8 @@ func (ms *MonitorService) detectOneWithContext(ctx context.Context, target *sqli
 		return validate("messages", res, extractTextFromAnthropic)
 
 	case "gemini":
-		segments := strings.Split(modelID, "/")
+		trimmedModelID := strings.TrimPrefix(modelID, "models/")
+		segments := strings.Split(trimmedModelID, "/")
 		quotedParts := make([]string, 0, len(segments))
 		for i, seg := range segments {
 			if i == len(segments)-1 {
@@ -1184,7 +1227,7 @@ func (ms *MonitorService) detectOneWithContext(ctx context.Context, target *sqli
 		extHeaders["x-goog-api-key"] = target.APIKey
 		body := map[string]any{
 			"contents":         []map[string]any{{"parts": []map[string]any{{"text": prompt}}}},
-			"generationConfig": map[string]any{"maxOutputTokens": 10},
+			"generationConfig": map[string]any{"maxOutputTokens": 256},
 		}
 		res, err := httpJSONWithContext(ctx, client, "POST", reqURL, extHeaders, body)
 		if err != nil {

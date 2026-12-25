@@ -428,6 +428,8 @@
         e.preventDefault();
       });
 
+      this._angleRaf = null;
+      this._pendingAngleEvent = null;
       this.addListener(window, 'pointermove', (e) => {
         if (this.dragging && (this.pointerId === null || e.pointerId === this.pointerId)) {
           const c = this.constrainPosition(
@@ -439,11 +441,18 @@
           this.startSpringLoop();
         }
 
-        // Update rim specular angle smoothly toward pointer direction
-        const cx = this.pos.x + this.width * 0.5;
-        const cy = this.pos.y + this.height * 0.5;
-        const angleDeg = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI + 90;
-        this.container.style.setProperty('--lg-angle', `${angleDeg.toFixed(1)}deg`);
+        this._pendingAngleEvent = { clientX: e.clientX, clientY: e.clientY };
+        if (this._angleRaf === null) {
+          this._angleRaf = requestAnimationFrame(() => {
+            this._angleRaf = null;
+            const ev = this._pendingAngleEvent;
+            if (!ev || !this.container) return;
+            const cx = this.pos.x + this.width * 0.5;
+            const cy = this.pos.y + this.height * 0.5;
+            const angleDeg = (Math.atan2(ev.clientY - cy, ev.clientX - cx) * 180) / Math.PI + 90;
+            this.container.style.setProperty('--lg-angle', `${angleDeg.toFixed(1)}deg`);
+          });
+        }
       }, { passive: true });
 
       const stopDrag = (e) => {
@@ -457,6 +466,7 @@
       this.addListener(window, 'pointerup', stopDrag);
       this.addListener(window, 'pointercancel', stopDrag);
 
+      this._wheelRaf = null;
       this.addListener(this.container, 'wheel', (e) => {
         e.preventDefault();
         const prevW = this.width;
@@ -471,8 +481,14 @@
         const c = this.constrainPosition(this.pos.tx + dx, this.pos.ty + dy);
         this.pos.x = this.pos.tx = c.x;
         this.pos.y = this.pos.ty = c.y;
-        this.rebuildMap();
         this.applyTransform(1, 1);
+        if (this._wheelRaf === null) {
+          this._wheelRaf = requestAnimationFrame(() => {
+            this._wheelRaf = null;
+            this.rebuildMap();
+            this.applyTransform(1, 1);
+          });
+        }
       }, { passive: false });
 
       this.addListener(this.container, 'dblclick', () => {
@@ -507,6 +523,14 @@
       if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
+      }
+      if (this._angleRaf !== null) {
+        cancelAnimationFrame(this._angleRaf);
+        this._angleRaf = null;
+      }
+      if (this._wheelRaf !== null) {
+        cancelAnimationFrame(this._wheelRaf);
+        this._wheelRaf = null;
       }
       for (const item of this.listeners) {
         item.target.removeEventListener(item.type, item.handler, item.options);
