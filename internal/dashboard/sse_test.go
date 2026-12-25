@@ -49,11 +49,30 @@ func TestSSEBus_PublishAndServeHTTP(t *testing.T) {
 
 func TestSSEBus_CloseClosesSubscribers(t *testing.T) {
 	bus := NewSSEBus()
-	ch := bus.subscribe()
+	ch, ok := bus.subscribe()
+	if !ok {
+		t.Fatalf("expected subscribe to succeed")
+	}
 	bus.Close()
 
 	if _, ok := <-ch; ok {
 		t.Fatalf("subscriber channel should be closed")
+	}
+}
+
+func TestSSEBus_MaxSubscribersLimit(t *testing.T) {
+	bus := NewSSEBus()
+	bus.maxSubscribers = 1
+	defer bus.Close()
+
+	ch, ok := bus.subscribe()
+	if !ok {
+		t.Fatalf("first subscriber should be accepted")
+	}
+	defer bus.unsubscribe(ch)
+
+	if _, ok2 := bus.subscribe(); ok2 {
+		t.Fatalf("second subscriber should be rejected when maxSubscribers=1")
 	}
 }
 
